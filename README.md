@@ -85,6 +85,8 @@ Mei 是一款面向 Android 的音乐播放器，围绕日常听歌、歌单管�
 ./gradlew :app:assembleDebug
 ```
 
+调试包使用独立的应用 ID `com.ljyh.mei.debug`、名称「梅 Debug」、版本名带 `-debug` 后缀，可与正式包安装在同一台设备上互不覆盖；正式包保持 `com.ljyh.mei` 不变。
+
 项目结构与各功能的修改入口见 [整体架构与修改入口](docs/architecture.md)。正式发布与测试包的构建流程分别见 [正式发布构建](docs/release-build.md) 和 [Beta 构建](docs/beta-build.md)。
 
 ## 开源致谢
