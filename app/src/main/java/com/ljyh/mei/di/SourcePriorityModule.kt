@@ -6,6 +6,10 @@ import com.ljyh.mei.playback.source.PrioritySourceResolver
 import com.ljyh.mei.playback.source.SourceEntry
 import com.ljyh.mei.playback.source.SourcePriorityConfigStore
 import com.ljyh.mei.playback.source.UnblockSourceProvider
+import com.ljyh.mei.playback.source.quota.QuotaGate
+import com.ljyh.mei.playback.source.quota.SlidingWindowQuotaGate
+import com.ljyh.mei.playback.source.quota.SourceQuotaConfigStore
+import com.ljyh.mei.playback.source.quota.SourceQuotaRulesSource
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
@@ -23,6 +27,7 @@ object SourcePriorityModule {
         lxGroup: LxGroupSourceProvider,
         unblock: UnblockSourceProvider,
         config: SourcePriorityConfigStore,
+        quota: QuotaGate,
     ): PrioritySourceResolver = PrioritySourceResolver(
         mapOf(
             SourceEntry.NetEase to netEase,
@@ -30,5 +35,13 @@ object SourcePriorityModule {
             SourceEntry.Unblock to unblock,
         ),
         config,
+        quota,
     )
+
+    @Provides
+    fun provideQuotaRulesSource(store: SourceQuotaConfigStore): SourceQuotaRulesSource = store
+
+    @Singleton
+    @Provides
+    fun provideQuotaGate(gate: SlidingWindowQuotaGate): QuotaGate = gate
 }

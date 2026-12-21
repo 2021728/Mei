@@ -9,6 +9,7 @@ import android.content.Intent
 import android.hardware.usb.UsbManager
 import android.media.AudioManager
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Binder
 import android.os.Build
@@ -64,7 +65,10 @@ import com.google.common.util.concurrent.ListenableFuture
 import com.google.common.util.concurrent.MoreExecutors
 import com.ljyh.mei.MainActivity
 import com.ljyh.mei.R
+import com.ljyh.mei.constants.AutoDownloadOnPlayKey
+import com.ljyh.mei.constants.AutoDownloadOnPlayWifiOnlyKey
 import com.ljyh.mei.constants.DesktopLyricsEnabledKey
+import com.ljyh.mei.constants.DownloadQuality
 import com.ljyh.mei.constants.IsShuffleModeKey
 import com.ljyh.mei.constants.LastPlaybackQueueKey
 import com.ljyh.mei.constants.MusicQuality
@@ -103,6 +107,7 @@ import com.ljyh.mei.playback.queue.PlaybackQueueSnapshotCodec
 import com.ljyh.mei.playback.queue.QueueSource
 import com.ljyh.mei.playback.sleep.SleepDetectionController
 import com.ljyh.mei.playback.sleep.SleepTimer
+import com.ljyh.mei.download.DownloadManager
 import com.ljyh.mei.playback.source.AudioFormatTier
 import com.ljyh.mei.playback.source.CacheManager
 import com.ljyh.mei.playback.source.CacheManager.getCacheDataSourceFactory
@@ -110,6 +115,7 @@ import com.ljyh.mei.playback.source.CacheManager.isContentFullyCached
 import com.ljyh.mei.playback.source.MediaUriProvider
 import com.ljyh.mei.playback.source.MusicLoadErrorHandlingPolicy
 import com.ljyh.mei.playback.source.PlaybackSourceInfo
+import com.ljyh.mei.playback.source.QualityTier
 import com.ljyh.mei.playback.source.SourceNotFoundException
 import com.ljyh.mei.playback.transition.SmartTransitionController
 import com.ljyh.mei.playback.transition.TransitionAudioProbe
@@ -404,6 +410,8 @@ class MusicService : MediaLibraryService(),
                 sources.forEach { (mediaId, info) ->
                     if (shown[mediaId] == info) return@forEach
                     shown[mediaId] = info
+                    // 边听边下：复用刚解析好的播放流，不重新请求音源。
+                    maybeAutoSavePlayback(mediaId, info)
                     // A stream below the selected step is reported instead of silently relabelled.
                     if (info.fellBack) {
                         val wanted = info.requestedTier?.label.orEmpty()
@@ -838,6 +846,49 @@ class MusicService : MediaLibraryService(),
         playbackStats: PlaybackStats
     ) {
 
+    }
+
+    /** "边听边下": enqueue the stream that just started playing, reusing its resolved URL. */
+    private suspend fun maybeAutoSavePlayback(mediaId: String, info: PlaybackSourceInfo) {
+        if (info.name == "本地") return
+        if (player.currentMediaItem?.mediaId != mediaId) return
+        val prefs = dataStore.data.first()
+        if (prefs[AutoDownloadOnPlayKey] != true) return
+        val wifiOnly = prefs[AutoDownloadOnPlayWifiOnlyKey] ?: true
+        if (wifiOnly && !onWifi()) return
+        val tier = info.tier ?: return
+        val metadata = player.mediaMetadata
+        val title = metadata.title?.toString().orEmpty()
+        if (title.isBlank()) return
+        val quality = when (tier) {
+            QualityTier.HiRes -> DownloadQuality.HIRES
+            QualityTier.Lossless -> DownloadQuality.LOSSLESS
+            QualityTier.High -> DownloadQuality.EXHIGH
+            QualityTier.Low -> DownloadQuality.STANDARD
+        }
+        try {
+            DownloadManager.autoSaveFromPlayback(
+                context = this,
+                songId = mediaId,
+                title = title,
+                artist = metadata.artist?.toString().orEmpty(),
+                album = metadata.albumTitle?.toString().orEmpty(),
+                cover = metadata.artworkUri?.toString().orEmpty(),
+                durationMs = metadata.durationMs?.takeIf { it > 0 } ?: 0L,
+                quality = quality,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Timber.tag("MusicService").w("auto save on play failed: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun onWifi(): Boolean {
+        val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+        val capabilities = manager.getNetworkCapabilities(manager.activeNetwork) ?: return false
+        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
     }
 
     private fun createDataSourceFactory(): DataSource.Factory {

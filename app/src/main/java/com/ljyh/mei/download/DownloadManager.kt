@@ -6,6 +6,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import com.ljyh.mei.AppContext
+import com.ljyh.mei.constants.DownloadPathKey
 import com.ljyh.mei.constants.DownloadQuality
 import com.ljyh.mei.constants.DownloadQualityKey
 import dagger.hilt.android.EntryPointAccessors
@@ -68,6 +69,7 @@ object DownloadManager {
         playlistId: String = "",
         downloadPath: String = getDefaultDownloadPath(),
         saveSeparateLyrics: Boolean = false,
+        origin: String = "MANUAL",
     ) {
         DownloadWorker.createNotificationChannel(context)
 
@@ -95,6 +97,7 @@ object DownloadManager {
                     quality = "",
                     requestedQuality = quality.name,
                     durationMs = info.duration.takeIf { it > 0 },
+                    origin = origin,
                     saveSeparateLyrics = saveSeparateLyrics,
                     createdAt = System.currentTimeMillis(),
                     updatedAt = System.currentTimeMillis()
@@ -252,9 +255,49 @@ object DownloadManager {
                 .toSet()
         }
 
+    /**
+     * "边听边下": enqueue the currently playing stream with its metadata. The worker checks
+     * [com.ljyh.mei.playback.source.PlaybackStreamCache] first, so the URL just resolved for
+     * playback is reused without spending another source request.
+     */
+    suspend fun autoSaveFromPlayback(
+        context: Context,
+        songId: String,
+        title: String,
+        artist: String,
+        album: String,
+        cover: String,
+        durationMs: Long,
+        quality: DownloadQuality,
+    ) {
+        if (isSongDownloaded(songId) || isSongDownloading(songId)) return
+        val path = context.dataStore.data.first()[DownloadPathKey] ?: getDefaultDownloadPath()
+        enqueue(
+            context = context,
+            songs = listOf(
+                SongDownloadInfo(
+                    songId = songId,
+                    url = null,
+                    songTitle = title,
+                    songArtist = artist.split("/").map { it.trim() }.filter { it.isNotBlank() },
+                    songAlbum = album,
+                    songCover = cover,
+                    duration = durationMs,
+                    fileType = "",
+                )
+            ),
+            playlistName = "边听边下",
+            quality = quality,
+            playlistId = "autoplay_${System.currentTimeMillis()}",
+            downloadPath = path,
+            saveSeparateLyrics = false,
+            origin = "AUTO_PLAY",
+        )
+    }
+
     suspend fun isSongDownloading(songId: String): Boolean {
         val db = AppDatabase.getDatabase(AppContext.instance)
         val task = db.downloadDao().getBySongId(songId)
-        return task?.status == DownloadStatus.DOWNLOADING || task?.status == DownloadStatus.PENDING
+        return task?.status?.isActive == true
     }
 }

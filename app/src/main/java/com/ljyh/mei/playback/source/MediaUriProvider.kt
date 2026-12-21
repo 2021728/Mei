@@ -7,6 +7,7 @@ import com.ljyh.mei.data.model.api.GetSongDetails
 import com.ljyh.mei.data.network.api.ApiService
 import com.ljyh.mei.di.repository.SongRepository
 import com.ljyh.mei.download.LocalSourceRegistry
+import com.ljyh.mei.playback.source.quota.QuotaPolicy
 import com.ljyh.mei.playback.source.lx.LxScriptStore
 import com.ljyh.mei.playback.source.lx.SourceRecoveryPolicy
 import com.ljyh.mei.playback.source.musicfree.MusicFreeStore
@@ -65,6 +66,7 @@ class MediaUriProvider @Inject constructor(
     private val priorityResolver: PrioritySourceResolver,
     private val priorityConfig: SourcePriorityConfigStore,
     private val localSources: LocalSourceRegistry,
+    private val playbackCache: PlaybackStreamCache,
 ) {
     private data class CachedUrl(
         val url: String, val expiresAtMs: Long, val playbackCacheKey: String,
@@ -73,6 +75,10 @@ class MediaUriProvider @Inject constructor(
         val entry: SourceEntry = SourceEntry.NetEase,
         /** NetEase precedes [entry] in the chain, so a failure here means it was already asked. */
         val neteaseTriedFirst: Boolean = false,
+        /** Container announced by the provider, reused as the download extension when present. */
+        val fileType: String? = null,
+        /** True only for online chain results, which downloads may reuse without a new request. */
+        val reusable: Boolean = false,
     )
     private val urlCache = ConcurrentHashMap<String, CachedUrl>()
     private val lastResolved = ConcurrentHashMap<String, CachedUrl>()
@@ -171,6 +177,8 @@ class MediaUriProvider @Inject constructor(
                     headers = candidate.headers,
                     entry = candidate.entry,
                     neteaseTriedFirst = chain.indexOf(SourceEntry.NetEase) < chain.indexOf(candidate.entry),
+                    fileType = candidate.fileType,
+                    reusable = true,
                 )
                 urlCache[lookupKey] = resolved
                 selected(mediaId, resolved, recordPlayback)
@@ -188,6 +196,18 @@ class MediaUriProvider @Inject constructor(
         if (!recordPlayback) return ResolvedMediaUri(cached.url.toUri(), cached.playbackCacheKey, cached.headers)
         lastResolved[mediaId] = cached
         _sourceInfo.update { it + (mediaId to cached.source) }
+        if (cached.reusable) {
+            // Downloads may reuse this exact stream instead of spending another source request.
+            playbackCache.record(
+                songId = mediaId,
+                url = cached.url,
+                headers = cached.headers,
+                fileType = cached.fileType,
+                tier = cached.source.tier,
+                sourceName = cached.source.name,
+                expiresAtMs = cached.expiresAtMs,
+            )
+        }
         if (lastResolved.size > 128) {
             lastResolved.keys.firstOrNull { it != mediaId }?.let { old ->
                 lastResolved.remove(old)
@@ -214,6 +234,7 @@ class MediaUriProvider @Inject constructor(
     fun invalidateRemoteUrl(mediaId: String) {
         urlCache.keys.removeIf { it.startsWith("$mediaId|") }
         musicFree.invalidate(mediaId)
+        playbackCache.invalidate(mediaId)
     }
 
     /**
@@ -231,6 +252,7 @@ class MediaUriProvider @Inject constructor(
                 lastResolved[mediaId] = cached.copy(source = cached.source.copy(actualTier = tier))
             }
         }
+        playbackCache.updateTier(mediaId, tier)
     }
 
     /**
@@ -243,6 +265,7 @@ class MediaUriProvider @Inject constructor(
         mediaId: String,
         quality: DownloadQuality,
         floor: QualityTier = QualityTier.High,
+        quotaPolicy: QuotaPolicy = QuotaPolicy.TryOnly,
     ): SourceCandidate? {
         val target = QualityTier.fromDownloadQuality(quality)
         val bottom = if (target.rank < floor.rank) target else floor
@@ -254,6 +277,7 @@ class MediaUriProvider @Inject constructor(
             tier = target,
             acceptedTiers = QualityTier.downloadTiers(target, bottom),
             strategy = SourceStrategy.QualityFirst,
+            quotaPolicy = quotaPolicy,
         )
         return try {
             priorityResolver.resolve(request)

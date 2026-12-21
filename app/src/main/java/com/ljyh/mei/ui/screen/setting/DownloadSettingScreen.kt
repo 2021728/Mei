@@ -24,6 +24,8 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import com.ljyh.mei.constants.AutoDownloadOnPlayKey
+import com.ljyh.mei.constants.AutoDownloadOnPlayWifiOnlyKey
 import com.ljyh.mei.constants.DownloadPathKey
 import com.ljyh.mei.constants.DownloadQuality
 import com.ljyh.mei.constants.DownloadQualityKey
@@ -112,6 +114,33 @@ fun DownloadSettingScreen(
                 val context = LocalContext.current
                 val activeDownloads by AppDatabase.getDatabase(context)
                     .downloadDao().activeCount().collectAsState(initial = 0)
+                val (autoDownloadOnPlay, onAutoDownloadOnPlayChange) = rememberPreference(
+                    key = AutoDownloadOnPlayKey,
+                    defaultValue = false,
+                )
+                val (autoDownloadWifiOnly, onAutoDownloadWifiOnlyChange) = rememberPreference(
+                    key = AutoDownloadOnPlayWifiOnlyKey,
+                    defaultValue = true,
+                )
+                SwitchPreference(
+                    title = { Text("边听边下") },
+                    description = "播放时复用刚解析的播放流自动加入下载，不额外请求音源；已在本地或下载中的歌曲会跳过",
+                    checked = autoDownloadOnPlay,
+                    onCheckedChange = onAutoDownloadOnPlayChange,
+                )
+                if (autoDownloadOnPlay) {
+                    SwitchPreference(
+                        title = { Text("边听边下仅 Wi-Fi") },
+                        description = "关闭后移动网络下也会自动缓存正在播放的歌曲",
+                        checked = autoDownloadWifiOnly,
+                        onCheckedChange = onAutoDownloadWifiOnlyChange,
+                    )
+                }
+                PreferenceEntry(
+                    title = { Text("音源请求限额") },
+                    description = "为网易云、解灰与各 LX 脚本分别设置每分钟请求上限",
+                    onClick = { Screen.SourceQuota.navigate(navController) },
+                )
                 PreferenceEntry(
                     title = { Text("下载管理") },
                     description = if (activeDownloads > 0) {

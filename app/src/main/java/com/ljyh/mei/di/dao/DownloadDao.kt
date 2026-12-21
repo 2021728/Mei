@@ -37,6 +37,9 @@ interface DownloadDao {
     @Query("UPDATE download_task SET sourceName = :sourceName WHERE songId = :songId")
     suspend fun updateSourceName(songId: String, sourceName: String?)
 
+    @Query("UPDATE download_task SET reusedFromPlayback = :reused WHERE songId = :songId")
+    suspend fun updateReused(songId: String, reused: Boolean)
+
     @Query("""
         UPDATE download_task
         SET status = 'FAILED', failureCode = :code, failureDetail = :detail,

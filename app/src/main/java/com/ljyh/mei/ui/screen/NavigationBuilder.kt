@@ -36,6 +36,7 @@ import com.ljyh.mei.ui.screen.setting.AudioOutputSettingsScreen
 import com.ljyh.mei.ui.screen.setting.SourceAndLyricsSettingsScreen
 import com.ljyh.mei.ui.screen.setting.DownloadManageScreen
 import com.ljyh.mei.ui.screen.setting.DownloadSettingScreen
+import com.ljyh.mei.ui.screen.setting.SourceQuotaSettingsScreen
 import com.ljyh.mei.ui.screen.setting.CacheSettingsScreen
 import com.ljyh.mei.ui.screen.setting.UsbExclusiveSettingsScreen
 import com.ljyh.mei.ui.screen.setting.PlaySettingScreen
@@ -178,6 +179,10 @@ internal fun NavGraphBuilder.navigationBuilder(
 
     pageDestination(Screen.DownloadManage.route) {
         DownloadManageScreen(scrollBehavior)
+    }
+
+    pageDestination(Screen.SourceQuota.route) {
+        SourceQuotaSettingsScreen(scrollBehavior)
     }
 
     pageDestination(Screen.LocalMusic.route) {

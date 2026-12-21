@@ -1,5 +1,9 @@
 package com.ljyh.mei.playback.source
 
+import com.ljyh.mei.playback.source.quota.NoQuotaGate
+import com.ljyh.mei.playback.source.quota.QuotaGate
+import com.ljyh.mei.playback.source.quota.QuotaKeys
+import com.ljyh.mei.playback.source.quota.QuotaPolicy
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
@@ -28,6 +32,7 @@ import javax.inject.Singleton
 class PrioritySourceResolver(
     private val providers: Map<SourceEntry, SourceProvider>,
     private val config: SourcePriorityConfigSource,
+    private val quota: QuotaGate = NoQuotaGate,
 ) {
 
     /** Budgets, kept settable so unit tests do not have to wait seconds for a timeout. */
@@ -154,6 +159,10 @@ class PrioritySourceResolver(
 
     private suspend fun ask(entry: SourceEntry, request: SourceRequest): SourceCandidate? {
         val provider = providers[entry] ?: return null
+        if (!acquireQuota(entry, request)) {
+            Timber.tag("AudioSource").i("Source %s skipped: request quota exhausted", entry.name)
+            return null
+        }
         return try {
             provider.resolve(request)
         } catch (cancelled: CancellationException) {
@@ -162,6 +171,20 @@ class PrioritySourceResolver(
             // Never put signed URLs or script code into logs.
             Timber.tag("AudioSource").w("Source %s failed: %s", entry.name, error.javaClass.simpleName)
             null
+        }
+    }
+
+    private fun quotaKeys(entry: SourceEntry): List<String> = when (entry) {
+        SourceEntry.NetEase -> listOf(QuotaKeys.NETEASE)
+        SourceEntry.LxGroup -> listOf(QuotaKeys.LX_GROUP)
+        SourceEntry.Unblock -> listOf(QuotaKeys.UNBLOCK)
+    }
+
+    private suspend fun acquireQuota(entry: SourceEntry, request: SourceRequest): Boolean {
+        val keys = quotaKeys(entry)
+        return when (val policy = request.quotaPolicy) {
+            QuotaPolicy.TryOnly -> quota.tryAcquire(keys)
+            is QuotaPolicy.Wait -> quota.acquire(keys, policy.maxWaitMs, policy.onWait)
         }
     }
 

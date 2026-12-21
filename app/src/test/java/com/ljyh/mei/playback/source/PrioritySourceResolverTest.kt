@@ -3,6 +3,9 @@ package com.ljyh.mei.playback.source
 import com.ljyh.mei.playback.source.SourceEntry.LxGroup
 import com.ljyh.mei.playback.source.SourceEntry.NetEase
 import com.ljyh.mei.playback.source.SourceEntry.Unblock
+import com.ljyh.mei.playback.source.quota.NoQuotaGate
+import com.ljyh.mei.playback.source.quota.QuotaGate
+import com.ljyh.mei.playback.source.quota.QuotaKeys
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -197,6 +200,25 @@ class PrioritySourceResolverTest {
         assertNotNull(resolver.resolve(request(tier = QualityTier.Low)))
     }
 
+    @Test fun anExhaustedQuotaSkipsTheNodeWithoutCallingItsProvider() = runBlocking {
+        val denyNetease = object : QuotaGate {
+            override suspend fun tryAcquire(keys: List<String>): Boolean =
+                keys.none { it == QuotaKeys.NETEASE }
+
+            override suspend fun acquire(keys: List<String>, maxWaitMs: Long, onWait: suspend (Long) -> Unit): Boolean =
+                tryAcquire(keys)
+
+            override suspend fun usedLastMinute(key: String): Int = 0
+        }
+        val netEase = FakeProvider { candidate(NetEase, QualityTier.High) }
+        val lx = FakeProvider { candidate(LxGroup, QualityTier.High) }
+        val resolver = resolver(lxFirst, SourceStrategy.SpeedFirst, netEase = netEase, lx = lx, quota = denyNetease)
+
+        assertEquals(LxGroup, resolver.resolve(request())?.entry)
+        assertEquals(0, netEase.calls)
+        assertEquals(1, lx.calls)
+    }
+
     @Test fun aRequestCanForceQualityFirstRegardlessOfTheSetting() = runBlocking {
         // Lossless playback and downloads must wait for the step even when speed-first is configured.
         val lx = FakeProvider { candidate(LxGroup, QualityTier.Lossless) }
@@ -219,6 +241,7 @@ class PrioritySourceResolverTest {
         netEase: SourceProvider? = null,
         lx: SourceProvider? = null,
         unblock: SourceProvider? = null,
+        quota: QuotaGate = NoQuotaGate,
     ) = PrioritySourceResolver(
         buildMap {
             netEase?.let { put(NetEase, it) }
@@ -226,6 +249,7 @@ class PrioritySourceResolverTest {
             unblock?.let { put(Unblock, it) }
         },
         FakeConfig(priority.copy(strategy = strategy)),
+        quota,
     ).apply {
         timing = PrioritySourceResolver.Timing(
             staggerMs = 5,

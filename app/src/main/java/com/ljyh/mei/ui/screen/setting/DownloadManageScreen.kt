@@ -373,10 +373,18 @@ private fun qualitySummary(task: DownloadTask): String? {
             val detail = task.failureDetail?.takeIf { it.isNotBlank() } ?: failureLabel(task.failureCode)
             "请求 $requested · $detail"
         }
-        DownloadStatus.COMPLETED -> when (verdict) {
-            QualityVerdict.FALLBACK.name ->
-                "请求 $requested → 实际 ${verified ?: "更低档"}（已回退）"
-            else -> listOfNotNull(verified, "已校验", source).joinToString(" · ").ifBlank { null }
+        DownloadStatus.COMPLETED -> {
+            val extras = listOfNotNull(
+                if (task.reusedFromPlayback == true) "复用播放流" else null,
+                if (task.origin == "AUTO_PLAY") "边听边下" else null,
+            )
+            if (verdict == QualityVerdict.FALLBACK.name) {
+                "请求 $requested → 实际 ${verified ?: "更低档"}（已回退）" +
+                    if (extras.isEmpty()) "" else " · " + extras.joinToString(" · ")
+            } else {
+                listOfNotNull(verified, "已校验", *extras.toTypedArray(), source)
+                    .joinToString(" · ").ifBlank { null }
+            }
         }
         DownloadStatus.VERIFYING -> "请求 $requested · 正在校验文件音质"
         DownloadStatus.RESOLVING, DownloadStatus.WAITING_QUOTA -> "请求 $requested"

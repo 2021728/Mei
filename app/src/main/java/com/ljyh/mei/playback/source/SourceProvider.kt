@@ -1,6 +1,7 @@
 package com.ljyh.mei.playback.source
 
 import com.ljyh.unblockneteasemusic.model.MusicTrack
+import com.ljyh.mei.playback.source.quota.QuotaPolicy
 
 /**
  * One resolution attempt for a single song. [target] is memoised by the caller, so a chain that
@@ -22,6 +23,8 @@ data class SourceRequest(
     val strictQuality: Boolean = false,
     /** Overrides the configured strategy for this one request (downloads, lossless playback). */
     val strategy: SourceStrategy? = null,
+    /** Playback tries once and skips a throttled node; downloads wait for the quota window. */
+    val quotaPolicy: QuotaPolicy = QuotaPolicy.TryOnly,
 ) {
     /** Accepted steps, highest first. */
     val tiers: List<QualityTier>

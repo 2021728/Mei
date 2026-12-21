@@ -156,6 +156,8 @@ val PageTransitionSpeedKey = stringPreferencesKey("pageTransitionSpeed")
 
 val DownloadPathKey = stringPreferencesKey("downloadPath")
 val DownloadQualityKey = stringPreferencesKey("downloadQuality")
+val AutoDownloadOnPlayKey = booleanPreferencesKey("autoDownloadOnPlay")
+val AutoDownloadOnPlayWifiOnlyKey = booleanPreferencesKey("autoDownloadOnPlayWifiOnly")
 val EmbedOriginalTtmlKey = booleanPreferencesKey("embedOriginalTtml")
 val QqTimeoutKey = stringPreferencesKey("qq_timeout")
 val QqLyricApiKey = stringPreferencesKey("qq_lyric_api")

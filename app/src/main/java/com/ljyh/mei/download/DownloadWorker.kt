@@ -21,6 +21,7 @@ import com.ljyh.mei.constants.DownloadQuality
 import com.ljyh.mei.R
 import com.ljyh.mei.playback.source.MediaUriProvider
 import com.ljyh.mei.playback.source.QualityTier
+import com.ljyh.mei.playback.source.quota.QuotaPolicy
 import com.ljyh.mei.playback.source.lx.AudioUrlProbe
 import com.ljyh.mei.data.model.room.DownloadTask
 import com.ljyh.mei.data.model.room.DownloadStatus
@@ -60,6 +61,7 @@ interface DownloadWorkerEntryPoint {
     fun audioUrlProbe(): AudioUrlProbe
     fun localSourceRegistry(): LocalSourceRegistry
     fun downloadedAudioVerifier(): DownloadedAudioVerifier
+    fun playbackStreamCache(): com.ljyh.mei.playback.source.PlaybackStreamCache
 }
 
 open class DownloadWorker(
@@ -125,6 +127,9 @@ open class DownloadWorker(
     }
     private val verifier: DownloadedAudioVerifier by lazy {
         EntryPointAccessors.fromApplication(applicationContext, DownloadWorkerEntryPoint::class.java).downloadedAudioVerifier()
+    }
+    private val playbackStreamCache: com.ljyh.mei.playback.source.PlaybackStreamCache by lazy {
+        EntryPointAccessors.fromApplication(applicationContext, DownloadWorkerEntryPoint::class.java).playbackStreamCache()
     }
     private val completedCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val failedCount = java.util.concurrent.atomic.AtomicInteger(0)
@@ -199,6 +204,7 @@ open class DownloadWorker(
         tempDir: File,
         relativePath: String,
         saveSeparateLyrics: Boolean,
+        usePlaybackReuse: Boolean = true,
     ) {
         val task = db.downloadDao().getBySongId(songId)
         if (task == null || task.status == DownloadStatus.PAUSED) {
@@ -239,11 +245,40 @@ open class DownloadWorker(
         // Downloads walk the chain quality-first with a floor: a lossless request may land on
         // 320k, but never on something below it, and never on an unverified pre-resolved URL.
         updateTask(db, songId, DownloadStatus.RESOLVING, 0)
-        val audio = try {
+
+        // Reuse the stream playback already resolved for this song: no chain request, no quota.
+        val reused = if (usePlaybackReuse) {
+            val accepted = QualityTier.downloadTiers(requestedTier, DownloadQualityJudge.floorFor(requestedTier))
+            playbackStreamCache.take(songId, accepted)?.let { entry ->
+                val type = entry.fileType?.takeIf { it.isNotBlank() }
+                    ?: audioUrlProbe.inspect(entry.url, entry.headers)?.fileType
+                val ext = DownloadFileNames.audioExtension(type.orEmpty(), entry.url)
+                if (ext == null) null else DownloadAudioSource(
+                    url = entry.url,
+                    fileType = ext,
+                    tier = entry.tier,
+                    headers = entry.headers,
+                    sourceName = "播放复用 · ${entry.sourceName}",
+                )
+            }
+        } else null
+        val reusedSource = reused != null
+        if (reusedSource) db.downloadDao().updateReused(songId, true)
+
+        val audio = reused ?: try {
             resolveDownloadAudio(
                 task = task,
                 defaultQuality = { DownloadManager.defaultQuality(applicationContext) },
-                resolveOnline = { id, quality -> mediaUriProvider.resolveForDownload(id, quality) },
+                resolveOnline = { id, quality ->
+                    // Downloads wait for a throttled source (showing the wait in the manager)
+                    // instead of giving up at the first quota hit.
+                    mediaUriProvider.resolveForDownload(
+                        id, quality,
+                        quotaPolicy = QuotaPolicy.Wait(65_000L) {
+                            updateTask(db, songId, DownloadStatus.WAITING_QUOTA, 0)
+                        },
+                    )
+                },
                 resolvePlugin = { id, quality -> mediaUriProvider.resolveMedia(id, quality, recordPlayback = false) },
                 probeFileType = { url, headers -> audioUrlProbe.inspect(url, headers)?.fileType },
             )
@@ -326,6 +361,13 @@ open class DownloadWorker(
             )
 
             if (metadata == null || !audioFile.exists()) {
+                // A reused playback URL can have expired or been single-use: drop it and retry
+                // once through the normal chain instead of failing the song.
+                if (reusedSource && usePlaybackReuse) {
+                    playbackStreamCache.invalidate(songId)
+                    processSong(songId, db, tempDir, relativePath, saveSeparateLyrics, usePlaybackReuse = false)
+                    return
+                }
                 failTask(db, songId, FailureCode.HTTP_ERROR, "下载音频失败或连接中断")
                 return
             }

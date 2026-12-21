@@ -1,5 +1,8 @@
 package com.ljyh.mei.playback.source.lx
 
+import com.ljyh.mei.playback.source.quota.NoQuotaGate
+import com.ljyh.mei.playback.source.quota.QuotaGate
+import com.ljyh.mei.playback.source.quota.QuotaKeys
 import com.ljyh.unblockneteasemusic.model.MusicTrack
 import kotlinx.coroutines.*
 import kotlinx.serialization.json.jsonObject
@@ -13,6 +16,7 @@ class LxSourceResolver @Inject constructor(
     private val store: LxScriptStore,
     private val catalog: LxCatalog,
     private val probe: AudioUrlProbe,
+    private val quota: QuotaGate = NoQuotaGate,
 ) {
     /**
      * [allowedTypes] are the quality steps the chain permits, highest first; the resolver never
@@ -34,6 +38,11 @@ class LxSourceResolver @Inject constructor(
         }.await()
         try {
             firstUsable(store.snapshot().filter { it.enabled }) { script ->
+                // Per-script quota; the node-level quota is already charged by the chain resolver.
+                if (!quota.tryAcquire(listOf(QuotaKeys.lxScript(script.id)))) {
+                    store.status(script.id, "已达到请求限额，本次跳过")
+                    return@firstUsable null
+                }
                 store.status(script.id, "正在获取播放地址")
                 try {
                     store.runtime().use(script, store.code(script)) {
