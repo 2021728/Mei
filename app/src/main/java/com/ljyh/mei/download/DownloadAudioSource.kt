@@ -11,6 +11,7 @@ internal data class DownloadAudioSource(
     val fileType: String,
     val tier: QualityTier?,
     val headers: Map<String, String>,
+    val sourceName: String? = null,
 )
 
 internal suspend fun resolveDownloadAudio(
@@ -39,5 +40,6 @@ internal suspend fun resolveDownloadAudio(
     val fileType = DownloadFileNames.audioExtension(reportedType.orEmpty(), "")
         ?: DownloadFileNames.audioExtension(probeFileType(url, headers).orEmpty(), url)
         ?: return null
-    return DownloadAudioSource(url, fileType, online?.tier, headers)
+    val sourceName = online?.source?.name ?: if (plugin != null) "MusicFree 插件" else null
+    return DownloadAudioSource(url, fileType, online?.tier, headers, sourceName)
 }

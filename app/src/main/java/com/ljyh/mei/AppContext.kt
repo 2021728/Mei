@@ -27,6 +27,7 @@ import com.ljyh.mei.utils.image.ArtworkRequestInterceptor
 import com.ljyh.mei.utils.power.canUseBatteryIntensiveFeatures
 import com.ljyh.mei.utils.preferences.dataStore
 import dagger.hilt.android.HiltAndroidApp
+import timber.log.Timber
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -46,12 +47,37 @@ class AppContext : Application(), SingletonImageLoader.Factory {
     @Inject lateinit var likedSongsRepository: LikedSongsRepository
     @Inject lateinit var userRepository: UserRepository
     @Inject lateinit var playbackLogs: PlaybackLogRepository
+    /**
+     * Confirms downloaded files still exist at start-up and periodically, so a file deleted
+     * outside the app stops winning local-first resolution.
+     */
+    private fun scheduleLocalSourceScan() {
+        runCatching {
+            val workManager = androidx.work.WorkManager.getInstance(this)
+            workManager.enqueueUniqueWork(
+                com.ljyh.mei.download.LocalSourceScanWorker.UNIQUE_STARTUP,
+                androidx.work.ExistingWorkPolicy.KEEP,
+                androidx.work.OneTimeWorkRequestBuilder<com.ljyh.mei.download.LocalSourceScanWorker>().build(),
+            )
+            workManager.enqueueUniquePeriodicWork(
+                com.ljyh.mei.download.LocalSourceScanWorker.UNIQUE_PERIODIC,
+                androidx.work.ExistingPeriodicWorkPolicy.KEEP,
+                androidx.work.PeriodicWorkRequestBuilder<com.ljyh.mei.download.LocalSourceScanWorker>(
+                    12, java.util.concurrent.TimeUnit.HOURS,
+                ).build(),
+            )
+        }.onFailure { error ->
+            Timber.tag("AppContext").w("Local source scan scheduling failed: ${error.javaClass.simpleName}")
+        }
+    }
+
     private val startupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
         instance = this
         registerActivityLifecycleCallbacks(com.ljyh.mei.playback.usb.UsbAppVisibility)
+        scheduleLocalSourceScan()
         startupScope.launch {
             dataStore.data
                 .map { preferences -> preferences[CookieKey].orEmpty() to preferences[UserIdKey].orEmpty() }

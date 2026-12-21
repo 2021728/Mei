@@ -13,22 +13,24 @@ object AudioFormatTier {
     private const val FLAC_HI_RES_RATE = 48_000
     private const val FLAC_HI_RES_BITRATE = 1_400_000
 
-    fun of(mimeType: String?, sampleRate: Int?, bitrate: Int?): QualityTier? {
+    fun of(mimeType: String?, sampleRate: Int?, bitrate: Int?, bitDepth: Int? = null): QualityTier? {
         val mime = mimeType?.lowercase() ?: return null
         val rate = sampleRate ?: 0
         val bitRate = bitrate ?: 0
+        val depth = bitDepth ?: 0
         return when {
             mime.contains("flac") || mime.contains("alac") || mime.contains("x-flac") ->
-                if (rate > FLAC_HI_RES_RATE || bitRate >= FLAC_HI_RES_BITRATE) QualityTier.HiRes
+                if (rate > FLAC_HI_RES_RATE || depth >= 24 || bitRate >= FLAC_HI_RES_BITRATE) QualityTier.HiRes
                 else QualityTier.Lossless
 
             mime.contains("mpeg") || mime.contains("mp3") ||
-                mime.contains("aac") || mime.contains("mp4a") || mime.contains("opus") ->
+                mime.contains("aac") || mime.contains("mp4a") || mime.contains("audio/mp4") ||
+                mime.contains("opus") ->
                 // A lossy stream cannot be lossless, whatever the label says.
                 if (bitRate >= HIGH_BITRATE) QualityTier.High else QualityTier.Low
 
             mime.contains("wav") || mime.contains("raw") ->
-                if (rate > FLAC_HI_RES_RATE) QualityTier.HiRes else QualityTier.Lossless
+                if (rate > FLAC_HI_RES_RATE || depth >= 24) QualityTier.HiRes else QualityTier.Lossless
 
             else -> null
         }

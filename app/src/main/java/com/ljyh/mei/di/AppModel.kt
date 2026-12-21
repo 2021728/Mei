@@ -1,6 +1,8 @@
 package com.ljyh.mei.di
 
 import android.content.Context
+import com.ljyh.mei.di.dao.DownloadDao
+import com.ljyh.mei.di.dao.LocalSourceDao
 import com.ljyh.mei.di.dao.SongDao
 import com.ljyh.mei.di.repository.AlbumsRepository
 import com.ljyh.mei.di.repository.CachedLyricRepository
@@ -61,6 +63,12 @@ object AppModule {
     @Provides
     fun provideDownloadDao(db: AppDatabase): DownloadRepository =
         DownloadRepository(db.downloadDao(), db.songDao())
+
+    @Provides
+    fun provideLocalSourceDao(db: AppDatabase): LocalSourceDao = db.localSourceDao()
+
+    @Provides
+    fun provideDownloadDaoInstance(db: AppDatabase): DownloadDao = db.downloadDao()
 
     @Provides
     fun providePlaylistSongCrossRefDao(db: AppDatabase): PlaylistSongCrossRefRepository =

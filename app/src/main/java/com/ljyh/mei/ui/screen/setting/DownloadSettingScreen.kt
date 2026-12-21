@@ -20,13 +20,19 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarScrollBehavior
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import com.ljyh.mei.constants.DownloadPathKey
 import com.ljyh.mei.constants.DownloadQuality
 import com.ljyh.mei.constants.DownloadQualityKey
 import com.ljyh.mei.constants.EmbedOriginalTtmlKey
 import com.ljyh.mei.ui.screen.setting.component.EditTextPreference
 import com.ljyh.mei.ui.screen.setting.component.EnumListPreference
+import com.ljyh.mei.ui.screen.setting.component.PreferenceEntry
+import com.ljyh.mei.di.AppDatabase
+import com.ljyh.mei.ui.screen.Screen
 import com.ljyh.mei.ui.component.IconButton
 import com.ljyh.mei.ui.screen.setting.component.PreferenceSection
 import com.ljyh.mei.ui.screen.setting.component.SwitchPreference
@@ -99,6 +105,21 @@ fun DownloadSettingScreen(
                     icon = { Icon(Icons.Rounded.Lyrics, null) },
                     checked = embedOriginalTtml,
                     onCheckedChange = onEmbedOriginalTtmlChange
+                )
+            }
+
+            PreferenceSection("下载队列") {
+                val context = LocalContext.current
+                val activeDownloads by AppDatabase.getDatabase(context)
+                    .downloadDao().activeCount().collectAsState(initial = 0)
+                PreferenceEntry(
+                    title = { Text("下载管理") },
+                    description = if (activeDownloads > 0) {
+                        "$activeDownloads 个任务进行中 · 查看进度、音质校验与失败原因"
+                    } else {
+                        "查看下载进度、音质校验与失败原因"
+                    },
+                    onClick = { Screen.DownloadManage.navigate(navController) },
                 )
             }
         }

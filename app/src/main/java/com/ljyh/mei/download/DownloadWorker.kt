@@ -17,8 +17,10 @@ import androidx.core.net.toUri
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.ljyh.mei.MainActivity
+import com.ljyh.mei.constants.DownloadQuality
 import com.ljyh.mei.R
 import com.ljyh.mei.playback.source.MediaUriProvider
+import com.ljyh.mei.playback.source.QualityTier
 import com.ljyh.mei.playback.source.lx.AudioUrlProbe
 import com.ljyh.mei.data.model.room.DownloadTask
 import com.ljyh.mei.data.model.room.DownloadStatus
@@ -56,6 +58,8 @@ interface DownloadWorkerEntryPoint {
     fun downloadLyricProvider(): DownloadLyricProvider
     fun mediaUriProvider(): MediaUriProvider
     fun audioUrlProbe(): AudioUrlProbe
+    fun localSourceRegistry(): LocalSourceRegistry
+    fun downloadedAudioVerifier(): DownloadedAudioVerifier
 }
 
 open class DownloadWorker(
@@ -115,6 +119,12 @@ open class DownloadWorker(
     }
     private val audioUrlProbe: AudioUrlProbe by lazy {
         EntryPointAccessors.fromApplication(applicationContext, DownloadWorkerEntryPoint::class.java).audioUrlProbe()
+    }
+    private val localSourceRegistry: LocalSourceRegistry by lazy {
+        EntryPointAccessors.fromApplication(applicationContext, DownloadWorkerEntryPoint::class.java).localSourceRegistry()
+    }
+    private val verifier: DownloadedAudioVerifier by lazy {
+        EntryPointAccessors.fromApplication(applicationContext, DownloadWorkerEntryPoint::class.java).downloadedAudioVerifier()
     }
     private val completedCount = java.util.concurrent.atomic.AtomicInteger(0)
     private val failedCount = java.util.concurrent.atomic.AtomicInteger(0)
@@ -196,37 +206,39 @@ open class DownloadWorker(
             updateTask(db, songId, DownloadStatus.FAILED, 0)
             return
         }
+        val queuedQuality = DownloadQuality.entries.firstOrNull { it.name == task.requestedQuality }
+        val requestedTier = QualityTier.fromDownloadQuality(
+            queuedQuality ?: DownloadManager.defaultQuality(applicationContext),
+        )
+        val expectedDurationMs = task.durationMs?.takeIf { it > 0 }
 
         val existingSong = db.songDao().getSong(songId).first()
-        if (existingSong != null && existingSong.path != null) {
-            val isValid = if (existingSong.path.startsWith("content://")) {
+        val existingPath = existingSong?.path?.takeIf { it.isNotBlank() }
+        if (existingPath != null && localSourceRegistry.isPlayableSource(songId, existingPath)) {
+            val existingTier = localSourceRegistry.verifiedTierOf(songId)
+            val existingVerdict = DownloadQualityJudge.verdict(requestedTier, existingTier, null, null)
+            if (existingVerdict == QualityVerdict.MATCH) {
                 try {
-                    applicationContext.contentResolver.openInputStream(
-                        existingSong.path.toUri()
-                    )?.use { true } ?: false
-                } catch (_: Exception) { false }
-            } else {
-                File(existingSong.path).exists()
-            }
-            if (isValid) {
-                try {
-                    repairTagsIfNeeded(songId, task, existingSong.path, tempDir)
+                    repairTagsIfNeeded(songId, task, existingPath, tempDir)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Timber.e(e, "Tag repair failed for ${task.songTitle}")
                 }
-                if (saveSeparateLyrics) {
-                    saveLyricSidecar(songId, task, existingSong.folderPath ?: relativePath)
-                }
-                updateTask(db, songId, DownloadStatus.COMPLETED, 100)
+                if (saveSeparateLyrics) saveLyricSidecar(songId, task, existingSong.folderPath ?: relativePath)
+                db.downloadDao().completeExisting(
+                    songId, existingTier!!.label, existingVerdict.name, System.currentTimeMillis(),
+                )
                 completedCount.incrementAndGet()
                 return
             }
+            // The stored file sits below the requested step: fall through and try to replace it
+            // with something better rather than reporting it as already done.
         }
 
         // Downloads walk the chain quality-first with a floor: a lossless request may land on
         // 320k, but never on something below it, and never on an unverified pre-resolved URL.
+        updateTask(db, songId, DownloadStatus.RESOLVING, 0)
         val audio = try {
             resolveDownloadAudio(
                 task = task,
@@ -242,10 +254,13 @@ open class DownloadWorker(
             null
         }
         if (audio == null) {
-            failedCount.incrementAndGet()
-            updateTask(db, songId, DownloadStatus.FAILED, 0)
+            failTask(
+                db, songId, FailureCode.NO_SOURCE,
+                "没有可用音源（或所有音源均无${requestedTier.label}档位）",
+            )
             return
         }
+        audio.sourceName?.takeIf { it.isNotBlank() }?.let { db.downloadDao().updateSourceName(songId, it) }
 
         updateTask(db, songId, DownloadStatus.DOWNLOADING, 0)
 
@@ -256,25 +271,43 @@ open class DownloadWorker(
             findMediaStoreAudio(applicationContext, fileName, relativePath)
         }
         if (existingMedia != null) {
-            try {
-                repairTagsIfNeeded(songId, task.copy(fileType = suffix), existingMedia.uri.toString(), tempDir)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Timber.e(e, "Tag repair failed for existing MediaStore file ${task.songTitle}")
-            }
-            if (saveSeparateLyrics) saveLyricSidecar(songId, task, relativePath)
-            saveDownloadedSong(
-                db = db,
-                songId = songId,
-                task = task,
-                uri = existingMedia.uri,
-                durationMs = existingMedia.durationMs ?: existingSong?.duration ?: 0L,
-                relativePath = relativePath
+            val verified = localSourceRegistry.verifyExisting(existingMedia.uri.toString())
+            val verdict = DownloadQualityJudge.verdict(
+                requestedTier, verified.tier, verified.facts?.durationMs, expectedDurationMs,
             )
-            db.downloadDao().completeFile(songId, fileName, suffix, audio.tier?.label.orEmpty(), System.currentTimeMillis())
-            completedCount.incrementAndGet()
-            return
+            // Only an exact match is kept; a lower-quality leftover is replaced by a fresh attempt.
+            if (verified.tier != null && verdict == QualityVerdict.MATCH) {
+                try {
+                    repairTagsIfNeeded(songId, task.copy(fileType = suffix), existingMedia.uri.toString(), tempDir)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Timber.e(e, "Tag repair failed for existing MediaStore file ${task.songTitle}")
+                }
+                if (saveSeparateLyrics) saveLyricSidecar(songId, task, relativePath)
+                val durationMs = verified.facts?.durationMs ?: existingMedia.durationMs ?: existingSong?.duration ?: 0L
+                saveDownloadedSong(
+                    db = db,
+                    songId = songId,
+                    task = task,
+                    uri = existingMedia.uri,
+                    durationMs = durationMs,
+                    relativePath = relativePath,
+                )
+                db.downloadDao().completeVerified(
+                    songId, fileName, suffix, verified.tier.label, audio.tier?.label, verdict.name,
+                    System.currentTimeMillis(),
+                )
+                localSourceRegistry.recordVerifiedDownload(
+                    songId, existingMedia.uri.toString(), verified.facts, verified.tier, durationMs,
+                )
+                completedCount.incrementAndGet()
+                return
+            }
+            // A stale lower-quality or broken file must not shadow the fresh download.
+            withContext(Dispatchers.IO) {
+                runCatching { applicationContext.contentResolver.delete(existingMedia.uri, null, null) }
+            }
         }
 
         var tempFile: File? = null
@@ -292,62 +325,100 @@ open class DownloadWorker(
                 },
             )
 
-            if (metadata != null && audioFile.exists()) {
-                try {
-                    val lyric = metadata.lyric
-                    val tagStatus = AudioTagWriter.writeTagsWithCoverBytes(
-                        task.songTitle, task.songArtist, task.songAlbum,
-                        metadata.coverBytes, audioFile.absolutePath, lyric
-                    )
-                    if (lyric != null && tagStatus?.hasLyric != true) {
-                        Timber.w("Lyric tag verification failed for ${task.songTitle}")
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Timber.e(e, "writeTags failed for ${task.songTitle}")
-                }
+            if (metadata == null || !audioFile.exists()) {
+                failTask(db, songId, FailureCode.HTTP_ERROR, "下载音频失败或连接中断")
+                return
+            }
 
-                val audioDuration = withContext(Dispatchers.IO) {
-                    try {
-                        AudioFileIO.read(audioFile).audioHeader.trackLength
-                    } catch (_: Exception) { 0 }
+            try {
+                val lyric = metadata.lyric
+                val tagStatus = AudioTagWriter.writeTagsWithCoverBytes(
+                    task.songTitle, task.songArtist, task.songAlbum,
+                    metadata.coverBytes, audioFile.absolutePath, lyric
+                )
+                if (lyric != null && tagStatus?.hasLyric != true) {
+                    Timber.w("Lyric tag verification failed for ${task.songTitle}")
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Timber.e(e, "writeTags failed for ${task.songTitle}")
+            }
 
-                val mediaStoreUri = withContext(Dispatchers.IO) {
-                    insertToMediaStore(applicationContext, audioFile, fileName, suffix, relativePath)
+            // Measure the file that actually landed on disk before anything is published.
+            updateTask(db, songId, DownloadStatus.VERIFYING, 0)
+            val verified = withContext(Dispatchers.IO) { verifier.verify(audioFile) }
+            val verdict = DownloadQualityJudge.verdict(
+                requestedTier, verified.tier, verified.facts?.durationMs, expectedDurationMs,
+            )
+            if (verified.tier == null || verdict == QualityVerdict.BELOW_FLOOR ||
+                verdict == QualityVerdict.DURATION_MISMATCH
+            ) {
+                val code = when (verdict) {
+                    QualityVerdict.BELOW_FLOOR -> FailureCode.QUALITY_BELOW_FLOOR
+                    QualityVerdict.DURATION_MISMATCH -> FailureCode.DURATION_MISMATCH
+                    else -> FailureCode.QUALITY_UNKNOWN
                 }
+                val actual = verified.tier?.label ?: "无法识别"
+                val detail = buildString {
+                    append("实测 ").append(actual).append("，请求 ").append(requestedTier.label)
+                    if (verdict == QualityVerdict.DURATION_MISMATCH) append("，时长不符")
+                    if (verdict == QualityVerdict.BELOW_FLOOR) append("（低于下限 ${DownloadQualityJudge.floorFor(requestedTier).label}）")
+                }
+                failTask(db, songId, code, detail)
+                return
+            }
 
-                if (mediaStoreUri != null) {
-                    if (saveSeparateLyrics) saveLyricSidecar(
-                        songId, task, relativePath, metadata.lyric, lyricWasResolved = true,
-                    )
-                    saveDownloadedSong(
-                        db = db,
-                        songId = songId,
-                        task = task,
-                        uri = mediaStoreUri,
-                        durationMs = audioDuration.toLong() * 1_000L,
-                        relativePath = relativePath
-                    )
-                    db.downloadDao().completeFile(songId, fileName, suffix, audio.tier?.label.orEmpty(), System.currentTimeMillis())
-                    completedCount.incrementAndGet()
-                } else {
-                    failedCount.incrementAndGet()
-                    updateTask(db, songId, DownloadStatus.FAILED, 0)
-                }
+            val audioDuration = withContext(Dispatchers.IO) {
+                verified.facts?.durationMs?.div(1000) ?: try {
+                    AudioFileIO.read(audioFile).audioHeader.trackLength.toLong()
+                } catch (_: Exception) { 0L }
+            }
+
+            val mediaStoreUri = withContext(Dispatchers.IO) {
+                insertToMediaStore(applicationContext, audioFile, fileName, suffix, relativePath)
+            }
+            if (mediaStoreUri != null) {
+                if (saveSeparateLyrics) saveLyricSidecar(
+                    songId, task, relativePath, metadata.lyric, lyricWasResolved = true,
+                )
+                val durationMs = verified.facts?.durationMs ?: (audioDuration * 1000L)
+                saveDownloadedSong(
+                    db = db,
+                    songId = songId,
+                    task = task,
+                    uri = mediaStoreUri,
+                    durationMs = durationMs,
+                    relativePath = relativePath,
+                )
+                db.downloadDao().completeVerified(
+                    songId, fileName, suffix, verified.tier.label, audio.tier?.label, verdict.name,
+                    System.currentTimeMillis(),
+                )
+                localSourceRegistry.recordVerifiedDownload(
+                    songId, mediaStoreUri.toString(), verified.facts, verified.tier, durationMs,
+                )
+                completedCount.incrementAndGet()
             } else {
-                failedCount.incrementAndGet()
-                updateTask(db, songId, DownloadStatus.FAILED, 0)
+                failTask(db, songId, FailureCode.IO_ERROR, "写入系统媒体库失败")
             }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Timber.e(e, "Download failed for ${task.songTitle}")
-            failedCount.incrementAndGet()
-            updateTask(db, songId, DownloadStatus.FAILED, 0)
+            failTask(db, songId, FailureCode.IO_ERROR, "下载异常（${e.javaClass.simpleName}）")
         } finally {
             tempFile?.delete()
+        }
+    }
+
+    private suspend fun failTask(db: AppDatabase, songId: String, code: FailureCode, detail: String) {
+        failedCount.incrementAndGet()
+        try {
+            db.downloadDao().fail(songId, code.name, detail, System.currentTimeMillis())
+        } catch (e: Exception) {
+            Timber.e(e, "failTask error")
+            updateTask(db, songId, DownloadStatus.FAILED, 0)
         }
     }
 

@@ -6,6 +6,7 @@ import com.ljyh.mei.constants.DownloadQuality
 import com.ljyh.mei.data.model.api.GetSongDetails
 import com.ljyh.mei.data.network.api.ApiService
 import com.ljyh.mei.di.repository.SongRepository
+import com.ljyh.mei.download.LocalSourceRegistry
 import com.ljyh.mei.playback.source.lx.LxScriptStore
 import com.ljyh.mei.playback.source.lx.SourceRecoveryPolicy
 import com.ljyh.mei.playback.source.musicfree.MusicFreeStore
@@ -26,6 +27,8 @@ import javax.inject.Inject
 import javax.inject.Singleton
 
 class SourceNotFoundException(message: String) : IOException(message)
+
+private const val LOCAL_IDENTITY = "local"
 data class ResolvedMediaUri(val uri: Uri, val cacheKey: String, val headers: Map<String, String> = emptyMap())
 
 /**
@@ -61,6 +64,7 @@ class MediaUriProvider @Inject constructor(
     private val musicFree: MusicFreeStore,
     private val priorityResolver: PrioritySourceResolver,
     private val priorityConfig: SourcePriorityConfigStore,
+    private val localSources: LocalSourceRegistry,
 ) {
     private data class CachedUrl(
         val url: String, val expiresAtMs: Long, val playbackCacheKey: String,
@@ -90,11 +94,23 @@ class MediaUriProvider @Inject constructor(
 
     suspend fun resolveMedia(mediaId: String, quality: String, recordPlayback: Boolean = true): ResolvedMediaUri {
         val baseKey = "$mediaId|${quality.lowercase()}|full-v1"
-        val localPath = songRepository.getSong(mediaId).firstOrNull()?.path
-            ?: songRepository.getSong("local_$mediaId").firstOrNull()?.path
-        if (localPath != null && (localPath.startsWith("content://") || File(localPath).exists())) {
-            if (recordPlayback) _sourceInfo.update { it + (mediaId to PlaybackSourceInfo("本地", null)) }
-            return ResolvedMediaUri(if (localPath.startsWith("content://")) Uri.parse(localPath) else Uri.fromFile(File(localPath)), baseKey)
+        // Local first, but only when the ledger confirms the file is still readable: a deleted or
+        // broken download must fall through to the online chain instead of failing the song.
+        for (localId in listOf(mediaId, "local_$mediaId")) {
+            val localPath = songRepository.getSong(localId).firstOrNull()?.path?.takeIf { it.isNotBlank() }
+                ?: continue
+            if (!localSources.isPlayableSource(localId, localPath)) continue
+            if (recordPlayback) {
+                _sourceInfo.update { it + (mediaId to PlaybackSourceInfo("本地", null)) }
+                lastResolved[mediaId] = CachedUrl(
+                    localPath, Long.MAX_VALUE, baseKey, LOCAL_IDENTITY,
+                    PlaybackSourceInfo("本地", null), "$mediaId|local",
+                )
+            }
+            return ResolvedMediaUri(
+                if (localPath.startsWith("content://")) Uri.parse(localPath) else Uri.fromFile(File(localPath)),
+                baseKey,
+            )
         }
         if (mediaId.toLongOrNull()?.let { it < 0 } == true) {
             val audio = musicFree.resolve(mediaId, quality)
@@ -185,6 +201,11 @@ class MediaUriProvider @Inject constructor(
     /** First refresh the official URL once; then exclude failing candidates and try other sources. */
     fun recoverAfterError(mediaId: String): Boolean {
         val previous = lastResolved.remove(mediaId) ?: return false
+        if (previous.identity == LOCAL_IDENTITY) {
+            // A local file that cannot be decoded must stop shadowing online sources on the retry.
+            localSources.vetoPlayback(mediaId)
+            return true
+        }
         invalidateRemoteUrl(mediaId)
         // Skip NetEase on the next attempt only when it was already asked and could not play.
         return recovery.failed(previous.recoveryKey, previous.identity, previous.neteaseTriedFirst)

@@ -8,6 +8,7 @@ import androidx.work.WorkManager
 import com.ljyh.mei.AppContext
 import com.ljyh.mei.constants.DownloadQuality
 import com.ljyh.mei.constants.DownloadQualityKey
+import dagger.hilt.android.EntryPointAccessors
 import com.ljyh.mei.data.model.domain.MediaMetadata
 import com.ljyh.mei.data.model.room.DownloadStatus
 import com.ljyh.mei.data.model.room.DownloadTask
@@ -93,6 +94,7 @@ object DownloadManager {
                     songCover = info.songCover,
                     quality = "",
                     requestedQuality = quality.name,
+                    durationMs = info.duration.takeIf { it > 0 },
                     saveSeparateLyrics = saveSeparateLyrics,
                     createdAt = System.currentTimeMillis(),
                     updatedAt = System.currentTimeMillis()
@@ -149,7 +151,7 @@ object DownloadManager {
                     songArtist = task.songArtist.split("/").map { it.trim() }.filter { it.isNotBlank() },
                     songAlbum = task.songAlbum,
                     songCover = task.songCover,
-                    duration = 0,
+                    duration = task.durationMs ?: 0,
                     fileType = task.fileType,
                 )
             ),
@@ -167,6 +169,44 @@ object DownloadManager {
             AppDatabase.getDatabase(context).downloadDao().delete(songId)
         }
     }
+
+    /** Re-queue a failed task with its original requested quality and metadata. */
+    suspend fun retrySong(
+        context: Context,
+        songId: String,
+        playlistName: String = "重试下载",
+    ) {
+        val db = AppDatabase.getDatabase(context)
+        val task = db.downloadDao().getBySongId(songId) ?: return
+        db.downloadDao().retryReset(songId, System.currentTimeMillis())
+        enqueue(
+            context = context,
+            songs = listOf(
+                SongDownloadInfo(
+                    songId = task.songId,
+                    url = null,
+                    songTitle = task.songTitle,
+                    songArtist = task.songArtist.split("/").map { it.trim() }.filter { it.isNotBlank() },
+                    songAlbum = task.songAlbum,
+                    songCover = task.songCover,
+                    duration = task.durationMs ?: 0,
+                    fileType = "",
+                )
+            ),
+            playlistName = playlistName,
+            quality = DownloadQuality.entries.firstOrNull { it.name == task.requestedQuality }
+                ?: defaultQuality(context),
+            playlistId = "retry_${songId}_${System.currentTimeMillis()}",
+            saveSeparateLyrics = task.saveSeparateLyrics,
+        )
+    }
+
+    /** Full ledger + header scan of locally stored downloads; returns the counters for UI feedback. */
+    suspend fun scanLocalSources(context: Context): LocalSourceRegistry.ScanSummary =
+        EntryPointAccessors.fromApplication(
+            context.applicationContext,
+            DownloadWorkerEntryPoint::class.java,
+        ).localSourceRegistry().scanAll()
 
     fun deleteAll(context: Context) {
         kotlinx.coroutines.runBlocking {

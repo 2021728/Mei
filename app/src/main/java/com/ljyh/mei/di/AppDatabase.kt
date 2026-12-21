@@ -15,6 +15,7 @@ import com.ljyh.mei.data.model.room.CacheColor
 import com.ljyh.mei.data.model.room.CachedLyric
 import com.ljyh.mei.data.model.room.DownloadTask
 import com.ljyh.mei.data.model.room.Like
+import com.ljyh.mei.data.model.room.LocalSource
 import com.ljyh.mei.data.model.room.PlaybackHistory
 import com.ljyh.mei.data.model.room.Playlist
 import com.ljyh.mei.data.model.room.PlaylistSongCrossRef
@@ -27,6 +28,7 @@ import com.ljyh.mei.di.dao.ColorDao
 import com.ljyh.mei.di.dao.DownloadDao
 import com.ljyh.mei.di.dao.HistoryDao
 import com.ljyh.mei.di.dao.LikeDao
+import com.ljyh.mei.di.dao.LocalSourceDao
 import com.ljyh.mei.di.dao.PlaylistDao
 import com.ljyh.mei.di.dao.PlaylistSongCrossRefDao
 import com.ljyh.mei.di.dao.QQSongDao
@@ -36,9 +38,10 @@ import com.ljyh.mei.di.dao.SongDao
     entities = [
         CacheColor::class, Song::class, Like::class, QQSong::class, Playlist::class,
         PlaybackHistory::class, AlbumEntity::class, ArtistEntity::class, AlbumArtistCrossRef::class,
-        CachedLyric::class, DownloadTask::class, PlaylistSongCrossRef::class, AlbumSubscription::class
+        CachedLyric::class, DownloadTask::class, PlaylistSongCrossRef::class, AlbumSubscription::class,
+        LocalSource::class
     ],
-    version = 21
+    version = 22
 )
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
@@ -52,6 +55,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun albumSubscriptionDao(): AlbumSubscriptionDao
     abstract fun cachedLyricDao(): CachedLyricDao
     abstract fun downloadDao(): DownloadDao
+    abstract fun localSourceDao(): LocalSourceDao
     abstract fun playlistSongCrossRefDao(): PlaylistSongCrossRefDao
 
     companion object {
@@ -221,11 +225,48 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_21_22 = object : Migration(21, 22) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Verified quality / stage details on download tasks. Nullable so old rows read fine.
+                listOf(
+                    "claimedQuality TEXT",
+                    "verifiedQuality TEXT",
+                    "qualityVerdict TEXT",
+                    "failureCode TEXT",
+                    "failureDetail TEXT",
+                    "sourceName TEXT",
+                    "reusedFromPlayback INTEGER",
+                    "origin TEXT",
+                    "durationMs INTEGER",
+                ).forEach { column ->
+                    db.execSQL("ALTER TABLE download_task ADD COLUMN $column")
+                }
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `local_source` (
+                        `songId` TEXT NOT NULL,
+                        `path` TEXT NOT NULL,
+                        `sourceType` TEXT NOT NULL,
+                        `state` TEXT NOT NULL,
+                        `sizeBytes` INTEGER NOT NULL,
+                        `modifiedAt` INTEGER NOT NULL,
+                        `container` TEXT,
+                        `tier` TEXT,
+                        `durationMs` INTEGER NOT NULL,
+                        `checkedAt` INTEGER NOT NULL,
+                        `detail` TEXT NOT NULL,
+                        PRIMARY KEY(`songId`)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
         internal val MIGRATIONS = arrayOf(
             MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12,
             MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16,
             MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20,
-            MIGRATION_20_21,
+            MIGRATION_20_21, MIGRATION_21_22,
         )
 
         @Volatile

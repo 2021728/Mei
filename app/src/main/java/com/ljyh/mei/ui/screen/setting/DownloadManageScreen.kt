@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.Error
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Pending
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -70,11 +71,15 @@ import dev.chrisbanes.haze.hazeSource
 import com.ljyh.mei.ui.local.LocalPlayerAwareWindowInsets
 import com.ljyh.mei.ui.screen.backToMain
 import com.ljyh.mei.download.DownloadManager
+import com.ljyh.mei.download.FailureCode
+import com.ljyh.mei.download.QualityVerdict
+import com.ljyh.mei.constants.DownloadQuality
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.ljyh.mei.ui.component.glass.MeiGlassIconButton
 import com.ljyh.mei.ui.component.layout.meiPageGutter
+import android.widget.Toast
 
 private enum class DownloadFilter(val label: String, val icon: ImageVector) {
     ALL("全部", Icons.Rounded.Download),
@@ -101,7 +106,7 @@ fun DownloadManageScreen(
         when (selectedFilter) {
             DownloadFilter.ALL -> allTasks
             DownloadFilter.ACTIVE -> allTasks.filter {
-                it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING
+                it.status.isActive
             }
             DownloadFilter.PAUSED -> allTasks.filter { it.status == DownloadStatus.PAUSED }
             DownloadFilter.COMPLETED -> allTasks.filter { it.status == DownloadStatus.COMPLETED }
@@ -114,7 +119,7 @@ fun DownloadManageScreen(
             when (filter) {
                 DownloadFilter.ALL -> allTasks.size
                 DownloadFilter.ACTIVE -> allTasks.count {
-                    it.status == DownloadStatus.PENDING || it.status == DownloadStatus.DOWNLOADING
+                    it.status.isActive
                 }
                 DownloadFilter.PAUSED -> allTasks.count { it.status == DownloadStatus.PAUSED }
                 DownloadFilter.COMPLETED -> allTasks.count { it.status == DownloadStatus.COMPLETED }
@@ -127,6 +132,18 @@ fun DownloadManageScreen(
         title = "下载管理",
         onNavigateBack = navController::navigateUp,
         actions = {
+            MeiGlassIconButton(onClick = {
+                scope.launch {
+                    val summary = DownloadManager.scanLocalSources(context)
+                    Toast.makeText(
+                        context,
+                        "扫描完成：正常 ${summary.ok} · 丢失 ${summary.missing} · 损坏 ${summary.corrupt}",
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            }) {
+                Icon(Icons.Rounded.Refresh, "扫描本地音源")
+            }
             if (allTasks.isNotEmpty()) {
                 MeiGlassIconButton(onClick = { DownloadManager.deleteAll(context) }) {
                     Icon(Icons.Rounded.Delete, "清空")
@@ -181,6 +198,7 @@ fun DownloadManageScreen(
                         }
                     },
                     onDelete = { DownloadManager.deleteTask(context, task.songId) },
+                    onRetry = { scope.launch { DownloadManager.retrySong(context, task.songId) } },
                 )
             }
         }
@@ -192,10 +210,14 @@ private fun DownloadTaskItem(
     task: DownloadTask,
     onPause: () -> Unit,
     onResume: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onRetry: () -> Unit,
 ) {
     val (statusIcon, statusColor) = when (task.status) {
-        DownloadStatus.DOWNLOADING -> Icons.Rounded.Download to MaterialTheme.colorScheme.primary
+        DownloadStatus.DOWNLOADING, DownloadStatus.VERIFYING ->
+            Icons.Rounded.Download to MaterialTheme.colorScheme.primary
+        DownloadStatus.RESOLVING, DownloadStatus.WAITING_QUOTA ->
+            Icons.Rounded.Pending to MaterialTheme.colorScheme.primary
         DownloadStatus.COMPLETED -> Icons.Rounded.CheckCircle to Color(0xFF4CAF50)
         DownloadStatus.FAILED -> Icons.Rounded.Error to MaterialTheme.colorScheme.error
         DownloadStatus.PENDING -> Icons.Rounded.Pending to MaterialTheme.colorScheme.onSurfaceVariant
@@ -248,12 +270,29 @@ private fun DownloadTaskItem(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            if (task.status == DownloadStatus.DOWNLOADING) {
-                Spacer(Modifier.height(4.dp))
-                LinearProgressIndicator(
-                    progress = { task.progress / 100f },
-                    modifier = Modifier.fillMaxWidth()
+            qualitySummary(task)?.let { line ->
+                Text(
+                    line,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = when {
+                        task.status == DownloadStatus.FAILED -> MaterialTheme.colorScheme.error
+                        task.qualityVerdict == QualityVerdict.FALLBACK.name -> Color(0xFFFFA726)
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (task.status.isActive) {
+                Spacer(Modifier.height(4.dp))
+                if (task.status == DownloadStatus.DOWNLOADING) {
+                    LinearProgressIndicator(
+                        progress = { task.progress / 100f },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
             }
         }
 
@@ -262,9 +301,13 @@ private fun DownloadTaskItem(
         Text(
             when (task.status) {
                 DownloadStatus.PENDING -> "等待"
+                DownloadStatus.WAITING_QUOTA -> "等待额度"
+                DownloadStatus.RESOLVING -> "解析音源"
                 DownloadStatus.DOWNLOADING -> "${task.progress}%"
+                DownloadStatus.VERIFYING -> "校验音质"
                 DownloadStatus.PAUSED -> "已暂停"
-                DownloadStatus.COMPLETED -> "完成"
+                DownloadStatus.COMPLETED ->
+                    if (task.qualityVerdict == QualityVerdict.FALLBACK.name) "已回退" else "完成"
                 DownloadStatus.FAILED -> "失败"
             },
             style = MaterialTheme.typography.labelSmall,
@@ -274,7 +317,8 @@ private fun DownloadTaskItem(
         Spacer(Modifier.width(4.dp))
 
         when (task.status) {
-            DownloadStatus.PENDING, DownloadStatus.DOWNLOADING -> {
+            DownloadStatus.PENDING, DownloadStatus.WAITING_QUOTA, DownloadStatus.RESOLVING,
+            DownloadStatus.DOWNLOADING, DownloadStatus.VERIFYING -> {
                 IconButton(onClick = onPause) {
                     Icon(Icons.Rounded.Pause, "暂停", modifier = Modifier.size(18.dp),
                         tint = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -294,7 +338,17 @@ private fun DownloadTaskItem(
                         tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f))
                 }
             }
-            DownloadStatus.COMPLETED, DownloadStatus.FAILED -> {
+            DownloadStatus.FAILED -> {
+                IconButton(onClick = onRetry) {
+                    Icon(Icons.Rounded.Refresh, "重试", modifier = Modifier.size(18.dp),
+                        tint = Color(0xFF4CAF50))
+                }
+                IconButton(onClick = onDelete) {
+                    Icon(Icons.Rounded.Delete, "删除", modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f))
+                }
+            }
+            DownloadStatus.COMPLETED -> {
                 IconButton(onClick = onDelete) {
                     Icon(Icons.Rounded.Delete, "删除", modifier = Modifier.size(18.dp),
                         tint = MaterialTheme.colorScheme.error.copy(alpha = 0.7f))
@@ -303,3 +357,44 @@ private fun DownloadTaskItem(
         }
     }
 }
+
+private fun requestedLabel(task: DownloadTask): String =
+    DownloadQuality.entries.firstOrNull { it.name == task.requestedQuality }?.label
+        ?: task.requestedQuality.orEmpty().ifBlank { "未知" }
+
+/** One line that always states requested vs delivered quality, fallback or failure reason. */
+private fun qualitySummary(task: DownloadTask): String? {
+    val requested = requestedLabel(task)
+    val verdict = task.qualityVerdict
+    val verified = task.verifiedQuality?.takeIf { it.isNotBlank() } ?: task.quality.takeIf { it.isNotBlank() }
+    val source = task.sourceName?.takeIf { it.isNotBlank() }
+    return when (task.status) {
+        DownloadStatus.FAILED -> {
+            val detail = task.failureDetail?.takeIf { it.isNotBlank() } ?: failureLabel(task.failureCode)
+            "请求 $requested · $detail"
+        }
+        DownloadStatus.COMPLETED -> when (verdict) {
+            QualityVerdict.FALLBACK.name ->
+                "请求 $requested → 实际 ${verified ?: "更低档"}（已回退）"
+            else -> listOfNotNull(verified, "已校验", source).joinToString(" · ").ifBlank { null }
+        }
+        DownloadStatus.VERIFYING -> "请求 $requested · 正在校验文件音质"
+        DownloadStatus.RESOLVING, DownloadStatus.WAITING_QUOTA -> "请求 $requested"
+        else -> task.requestedQuality?.takeIf { it.isNotBlank() }?.let { "请求 $requested" }
+    }
+}
+
+private fun failureLabel(code: String?): String = when (code) {
+    FailureCode.NO_SOURCE.name -> "无可用音源或该档位不可得"
+    FailureCode.QUALITY_BELOW_FLOOR.name -> "实测音质低于下限"
+    FailureCode.QUALITY_UNKNOWN.name -> "无法识别文件音质"
+    FailureCode.DURATION_MISMATCH.name -> "音频时长不符"
+    FailureCode.HTTP_ERROR.name -> "下载失败或连接中断"
+    FailureCode.IO_ERROR.name -> "写入媒体库失败"
+    FailureCode.INTERRUPTED.name -> "任务中断"
+    FailureCode.QUOTA_TIMEOUT.name -> "等待额度超时"
+    FailureCode.LOCAL_FILE_MISSING.name -> "本地文件已丢失，可重新下载"
+    FailureCode.LOCAL_FILE_UNPLAYABLE.name -> "本地文件无法使用，可重新下载"
+    else -> "失败"
+}
+
