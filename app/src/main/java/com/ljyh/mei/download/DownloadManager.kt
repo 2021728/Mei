@@ -2,31 +2,47 @@ package com.ljyh.mei.download
 
 import android.content.Context
 import androidx.core.net.toUri
+import androidx.work.Constraints
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
-import com.ljyh.mei.AppContext
+import com.ljyh.mei.constants.AutoDownloadOnPlayWifiOnlyKey
 import com.ljyh.mei.constants.DownloadPathKey
 import com.ljyh.mei.constants.DownloadQuality
 import com.ljyh.mei.constants.DownloadQualityKey
-import dagger.hilt.android.EntryPointAccessors
 import com.ljyh.mei.data.model.domain.MediaMetadata
 import com.ljyh.mei.data.model.room.DownloadStatus
 import com.ljyh.mei.data.model.room.DownloadTask
 import com.ljyh.mei.di.AppDatabase
 import com.ljyh.mei.utils.preferences.dataStore
-import java.io.File
+import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import timber.log.Timber
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 object DownloadManager {
-    private const val WORK_NAME_PREFIX = "download_playlist_"
+    const val QUEUE_WORK_NAME = "mei_download_queue"
+    private const val QUEUE_RETRY_WORK_NAME = "mei_download_queue_retry"
+    const val ORIGIN_MANUAL = "MANUAL"
+    const val ORIGIN_AUTO_PLAY = "AUTO_PLAY"
 
-    fun getDefaultDownloadPath(): String {
-        return "Music/Mei"
-    }
+    /** Paused by the user; checked by the downloader from any thread to stop mid-stream. */
+    internal val pausedIds: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    /** Songs the user deleted this session; save-while-playing must not immediately re-add them. */
+    internal val suppressedAutoSave: MutableSet<String> = ConcurrentHashMap.newKeySet()
+
+    fun getDefaultDownloadPath(): String = "Music/Mei"
+
+    private fun staging(context: Context): DownloadStagingCache =
+        EntryPointAccessors.fromApplication(
+            context.applicationContext, DownloadWorkerEntryPoint::class.java,
+        ).stagingCache()
 
     suspend fun enqueueTracks(
         context: Context,
@@ -51,9 +67,8 @@ object DownloadManager {
         },
         playlistName = playlistName,
         quality = quality,
-        playlistId = playlistId,
-        downloadPath = downloadPath,
         saveSeparateLyrics = saveSeparateLyrics,
+        origin = ORIGIN_MANUAL,
     )
 
     internal suspend fun defaultQuality(context: Context): DownloadQuality {
@@ -66,18 +81,15 @@ object DownloadManager {
         songs: List<SongDownloadInfo>,
         playlistName: String,
         quality: DownloadQuality,
-        playlistId: String = "",
-        downloadPath: String = getDefaultDownloadPath(),
         saveSeparateLyrics: Boolean = false,
-        origin: String = "MANUAL",
+        origin: String = ORIGIN_MANUAL,
     ) {
         DownloadWorker.createNotificationChannel(context)
-
+        val app = context.applicationContext
+        val relativePath = "Music/Mei/${DownloadFileNames.playlistName(playlistName)}"
         withContext(Dispatchers.IO) {
-            val db = AppDatabase.getDatabase(context)
-
-            val uniqueWorkName = WORK_NAME_PREFIX + playlistId.ifEmpty { System.currentTimeMillis().toString() }
-
+            val dao = AppDatabase.getDatabase(app).downloadDao()
+            val now = System.currentTimeMillis()
             val tasks = songs.map { info ->
                 DownloadTask(
                     songId = info.songId,
@@ -99,77 +111,104 @@ object DownloadManager {
                     durationMs = info.duration.takeIf { it > 0 },
                     origin = origin,
                     saveSeparateLyrics = saveSeparateLyrics,
-                    createdAt = System.currentTimeMillis(),
-                    updatedAt = System.currentTimeMillis()
+                    relativePath = relativePath,
+                    createdAt = now,
+                    updatedAt = now,
                 )
             }
+            dao.insertAll(tasks)
+            tasks.forEach { pausedIds.remove(it.songId) }
+            if (origin == ORIGIN_MANUAL) {
+                tasks.forEach { suppressedAutoSave.remove(it.songId) }
+            }
+        }
+        ensureQueueRunning(app)
+    }
 
-            db.downloadDao().insertAll(tasks)
+    // region queue scheduling
 
-            val songIdsJson = DownloadSongIdsCodec.encode(songs.map { it.songId })
-
-            val workRequest = OneTimeWorkRequestBuilder<DownloadWorker>()
+    /** Trigger the single download queue worker; safe to call from anywhere. */
+    fun ensureQueueRunning(context: Context, delayMs: Long = 0L) {
+        runCatching {
+            DownloadWorker.createNotificationChannel(context)
+            val app = context.applicationContext
+            val request = OneTimeWorkRequestBuilder<DownloadWorker>()
                 .addTag("download")
-                .addTag(uniqueWorkName)
-                .setInputData(
-                    androidx.work.Data.Builder()
-                        .putString(DownloadWorker.KEY_SONG_IDS, songIdsJson)
-                        .putString(DownloadWorker.KEY_PLAYLIST_NAME, playlistName)
-                        .putString(DownloadWorker.KEY_DOWNLOAD_PATH, downloadPath)
-                        .putBoolean(DownloadWorker.KEY_SAVE_SEPARATE_LYRICS, saveSeparateLyrics)
-                        .build()
+                .addTag(QUEUE_WORK_NAME)
+                .setConstraints(
+                    Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build(),
                 )
+                .apply { if (delayMs > 0L) setInitialDelay(delayMs, TimeUnit.MILLISECONDS) }
                 .build()
-
-            val wm = WorkManager.getInstance(context)
-            // Return only after WorkManager has persisted the operation. Callers may clear saved
-            // confirmation state after success, so acknowledging the queued operation early loses intent.
-            wm.enqueueUniqueWork(uniqueWorkName, ExistingWorkPolicy.REPLACE, workRequest).result.get()
-            Timber.tag("DownloadManager").d("Work enqueued: name=$uniqueWorkName, songs=${songs.size}")
+            WorkManager.getInstance(app).enqueueUniqueWork(
+                QUEUE_WORK_NAME, ExistingWorkPolicy.APPEND_OR_REPLACE, request,
+            )
+        }.onFailure { error ->
+            Timber.tag("DownloadManager").w("queue scheduling failed: %s", error.javaClass.simpleName)
         }
     }
 
+    internal fun scheduleQueueRetry(context: Context, delayMs: Long) {
+        runCatching {
+            DownloadWorker.createNotificationChannel(context)
+            val app = context.applicationContext
+            val request = OneTimeWorkRequestBuilder<DownloadWorker>()
+                .addTag("download")
+                .addTag(QUEUE_RETRY_WORK_NAME)
+                .setConstraints(
+                    Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build(),
+                )
+                .setInitialDelay(delayMs.coerceAtLeast(1_000L), TimeUnit.MILLISECONDS)
+                .build()
+            WorkManager.getInstance(app).enqueueUniqueWork(
+                QUEUE_RETRY_WORK_NAME, ExistingWorkPolicy.REPLACE, request,
+            )
+        }.onFailure { error ->
+            Timber.tag("DownloadManager").w("retry scheduling failed: %s", error.javaClass.simpleName)
+        }
+    }
+
+    /** Network is back: re-queue tasks that were waiting for an unmetered connection. */
+    suspend fun onNetworkAvailable(context: Context) {
+        withContext(Dispatchers.IO) {
+            AppDatabase.getDatabase(context).downloadDao()
+                .releaseWaitingNetwork(System.currentTimeMillis())
+        }
+        ensureQueueRunning(context)
+    }
+
+    // endregion
+
+    // region task controls
+
     fun pauseSong(context: Context, songId: String) {
+        pausedIds += songId
         kotlinx.coroutines.runBlocking {
-            AppDatabase.getDatabase(context).downloadDao().updateStatus(songId, DownloadStatus.PAUSED)
+            AppDatabase.getDatabase(context).downloadDao()
+                .updateStatus(songId, DownloadStatus.PAUSED, System.currentTimeMillis())
         }
     }
 
     suspend fun resumeSong(
         context: Context,
         songId: String,
-        playlistName: String,
-        downloadPath: String = getDefaultDownloadPath()
+        playlistName: String = "恢复下载",
+        downloadPath: String = getDefaultDownloadPath(),
     ) {
+        pausedIds.remove(songId)
         val db = AppDatabase.getDatabase(context)
-        val task = db.downloadDao().getBySongId(songId) ?: return
-        db.downloadDao().updateStatus(songId, DownloadStatus.PENDING)
-        enqueue(
-            context = context,
-            songs = listOf(
-                SongDownloadInfo(
-                    songId = task.songId,
-                    url = task.url,
-                    songTitle = task.songTitle,
-                    songArtist = task.songArtist.split("/").map { it.trim() }.filter { it.isNotBlank() },
-                    songAlbum = task.songAlbum,
-                    songCover = task.songCover,
-                    duration = task.durationMs ?: 0,
-                    fileType = task.fileType,
-                )
-            ),
-            playlistName = playlistName,
-            quality = DownloadQuality.entries.firstOrNull { it.name == task.requestedQuality }
-                ?: defaultQuality(context),
-            playlistId = "resume_${System.currentTimeMillis()}",
-            downloadPath = downloadPath,
-            saveSeparateLyrics = task.saveSeparateLyrics,
-        )
+        db.downloadDao().updateStatus(songId, DownloadStatus.PENDING, System.currentTimeMillis())
+        ensureQueueRunning(context)
     }
 
     fun deleteTask(context: Context, songId: String) {
         kotlinx.coroutines.runBlocking {
-            AppDatabase.getDatabase(context).downloadDao().delete(songId)
+            val db = AppDatabase.getDatabase(context)
+            val task = db.downloadDao().getBySongId(songId)
+            db.downloadDao().delete(songId)
+            if (task != null) {
+                task.requestedQuality?.let { staging(context).discard(songId, it) }
+            }
         }
     }
 
@@ -179,29 +218,48 @@ object DownloadManager {
         songId: String,
         playlistName: String = "重试下载",
     ) {
+        pausedIds.remove(songId)
         val db = AppDatabase.getDatabase(context)
-        val task = db.downloadDao().getBySongId(songId) ?: return
+        db.downloadDao().getBySongId(songId) ?: return
         db.downloadDao().retryReset(songId, System.currentTimeMillis())
-        enqueue(
-            context = context,
-            songs = listOf(
-                SongDownloadInfo(
-                    songId = task.songId,
-                    url = null,
-                    songTitle = task.songTitle,
-                    songArtist = task.songArtist.split("/").map { it.trim() }.filter { it.isNotBlank() },
-                    songAlbum = task.songAlbum,
-                    songCover = task.songCover,
-                    duration = task.durationMs ?: 0,
-                    fileType = "",
-                )
-            ),
-            playlistName = playlistName,
-            quality = DownloadQuality.entries.firstOrNull { it.name == task.requestedQuality }
-                ?: defaultQuality(context),
-            playlistId = "retry_${songId}_${System.currentTimeMillis()}",
-            saveSeparateLyrics = task.saveSeparateLyrics,
-        )
+        ensureQueueRunning(context)
+    }
+
+    /**
+     * Deletes a downloaded song from the device: MediaStore entry, song row, ledger row, task
+     * and any staged bytes. It also suppresses auto-save for the rest of this session.
+     */
+    suspend fun deleteDownloaded(context: Context, songId: String) = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        val db = AppDatabase.getDatabase(app)
+        val task = db.downloadDao().getBySongId(songId)
+        val song = db.songDao().getSongOnce(songId)
+        val uris = listOfNotNull(task?.publishedUri, song?.path).filter { it.isNotBlank() }.toSet()
+        for (path in uris) {
+            if (path.startsWith("content://")) {
+                runCatching { app.contentResolver.delete(path.toUri(), null, null) }
+                    .onFailure { Timber.tag("DownloadManager").w("delete media failed: %s", it.javaClass.simpleName) }
+            } else {
+                runCatching { File(path).delete() }
+            }
+        }
+        db.songDao().deleteById(songId)
+        db.localSourceDao().delete(songId)
+        db.downloadDao().delete(songId)
+        task?.requestedQuality?.let { staging(app).discard(songId, it) }
+        pausedIds.remove(songId)
+        suppressedAutoSave += songId
+    }
+
+    /** Re-download a completed but missing/corrupt file, or a failed task, keeping its quality. */
+    suspend fun redownloadTask(context: Context, songId: String) {
+        val app = context.applicationContext
+        val db = AppDatabase.getDatabase(app)
+        db.downloadDao().getBySongId(songId) ?: return
+        pausedIds.remove(songId)
+        suppressedAutoSave.remove(songId)
+        db.downloadDao().retryReset(songId, System.currentTimeMillis())
+        ensureQueueRunning(app)
     }
 
     /** Full ledger + header scan of locally stored downloads; returns the counters for UI feedback. */
@@ -214,31 +272,36 @@ object DownloadManager {
     fun deleteAll(context: Context) {
         kotlinx.coroutines.runBlocking {
             AppDatabase.getDatabase(context).downloadDao().deleteAll()
+            runCatching { staging(context).discardAll() }
+            pausedIds.clear()
         }
     }
 
     fun cancelAll(context: Context) {
-        WorkManager.getInstance(context).cancelAllWorkByTag("download")
+        pausedIds.clear()
+        runCatching { WorkManager.getInstance(context).cancelAllWorkByTag("download") }
     }
 
+    // endregion
+
     fun isSongDownloaded(songId: String): Boolean {
-        val db = AppDatabase.getDatabase(AppContext.instance)
+        val db = AppDatabase.getDatabase(AppContextHolder.context)
         val song = kotlinx.coroutines.runBlocking { db.songDao().getSong(songId).first() }
         val path = song?.path ?: return false
         if (path.startsWith("content://")) {
             return runCatching {
-                AppContext.instance.contentResolver.openInputStream(path.toUri())?.use { true } ?: false
+                AppContextHolder.context.contentResolver.openInputStream(path.toUri())?.use { true } ?: false
             }.getOrDefault(false)
         }
         return File(path).isFile
     }
 
-    /** Existing app-library files can have their lyrics repaired without an audio URL. */
+    /** Existing app-library files (local scan or finished downloads) can be kept without re-fetching. */
     suspend fun existingLocalSongIds(context: Context, songIds: Collection<String>): Set<String> =
         withContext(Dispatchers.IO) {
             if (songIds.isEmpty()) return@withContext emptySet()
             val wanted = songIds.toHashSet()
-            AppDatabase.getDatabase(context).songDao().getLocalSongs().first()
+            AppDatabase.getDatabase(context).songDao().getAllSong().first()
                 .asSequence()
                 .filter { it.id in wanted }
                 .filter { song ->
@@ -250,15 +313,13 @@ object DownloadManager {
                     } else {
                         File(path).isFile
                     }
-                }
-                .map { it.id }
-                .toSet()
+                }.map { it.id }.toSet()
         }
 
     /**
-     * "边听边下": enqueue the currently playing stream with its metadata. The worker checks
-     * [com.ljyh.mei.playback.source.PlaybackStreamCache] first, so the URL just resolved for
-     * playback is reused without spending another source request.
+     * "边听边下": register ONE download intent for the song that just started playing. The
+     * worker checks [PlaybackStreamCache] first so the URL just resolved for playback can be
+     * used without another source request; playback position / seeking never touches this task.
      */
     suspend fun autoSaveFromPlayback(
         context: Context,
@@ -270,7 +331,20 @@ object DownloadManager {
         durationMs: Long,
         quality: DownloadQuality,
     ) {
-        if (isSongDownloaded(songId) || isSongDownloading(songId)) return
+        if (songId in suppressedAutoSave) return
+        if (songId in pausedIds) return
+        val db = AppDatabase.getDatabase(context)
+        val existing = db.downloadDao().getBySongId(songId)
+        if (existing != null) {
+            // An in-flight, waiting or paused task already covers this song.
+            if (existing.status.isActive || existing.status == DownloadStatus.PAUSED) return
+            if (existing.status == DownloadStatus.COMPLETED) {
+                val path = db.songDao().getSongOnce(songId)?.path
+                val ledger = db.localSourceDao().get(songId)?.state
+                val healthy = ledger == null || ledger == com.ljyh.mei.data.model.room.LocalSourceState.OK.name
+                if (healthy && !path.isNullOrBlank() && fileOpenable(context, path)) return
+            }
+        }
         val path = context.dataStore.data.first()[DownloadPathKey] ?: getDefaultDownloadPath()
         enqueue(
             context = context,
@@ -284,20 +358,32 @@ object DownloadManager {
                     songCover = cover,
                     duration = durationMs,
                     fileType = "",
-                )
+                ),
             ),
             playlistName = "边听边下",
             quality = quality,
-            playlistId = "autoplay_${System.currentTimeMillis()}",
-            downloadPath = path,
             saveSeparateLyrics = false,
-            origin = "AUTO_PLAY",
+            origin = ORIGIN_AUTO_PLAY,
         )
     }
 
+    private fun fileOpenable(context: Context, path: String): Boolean =
+        if (path.startsWith("content://")) {
+            runCatching {
+                context.contentResolver.openInputStream(path.toUri())?.use { true } ?: false
+            }.getOrDefault(false)
+        } else {
+            File(path).isFile
+        }
+
     suspend fun isSongDownloading(songId: String): Boolean {
-        val db = AppDatabase.getDatabase(AppContext.instance)
+        val db = AppDatabase.getDatabase(AppContextHolder.context)
         val task = db.downloadDao().getBySongId(songId)
         return task?.status?.isActive == true
     }
+}
+
+/** Keeps the old [AppContext.instance] access without an import cycle in tests. */
+internal object AppContextHolder {
+    val context: Context get() = com.ljyh.mei.AppContext.instance
 }

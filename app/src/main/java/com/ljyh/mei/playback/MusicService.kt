@@ -196,6 +196,8 @@ class MusicService : MediaLibraryService(),
     private val serviceJob = SupervisorJob()
     var scope = CoroutineScope(Dispatchers.Main + serviceJob)
     private var historyJob: Job? = null
+    /** Songs already handed to save-while-playing for the current play-through. */
+    private val autoSaveTriggered = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private lateinit var playbackLogController: PlaybackLogController
 
     @Inject
@@ -287,6 +289,8 @@ class MusicService : MediaLibraryService(),
                 addListener(sleepTimer)
                 addListener(object : Player.Listener {
                     override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        autoSaveTriggered.clear()
+                        triggerAutoSave(mediaItem?.mediaId)
                         historyJob?.cancel()
                         if (mediaItem != null) {
                             historyJob = scope.launch {
@@ -312,6 +316,11 @@ class MusicService : MediaLibraryService(),
                             mediaId,
                             AudioFormatTier.of(format?.sampleMimeType, format?.sampleRate, format?.bitrate),
                         )
+                        triggerAutoSave(mediaId)
+                    }
+
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (isPlaying) triggerAutoSave(player.currentMediaItem?.mediaId)
                     }
 
                     override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
@@ -410,7 +419,7 @@ class MusicService : MediaLibraryService(),
                 sources.forEach { (mediaId, info) ->
                     if (shown[mediaId] == info) return@forEach
                     shown[mediaId] = info
-                    // 边听边下：复用刚解析好的播放流，不重新请求音源。
+                    // 边听边下：只在曲目真正开始播放后登记一次下载意图（快进不会重复触发）。
                     maybeAutoSavePlayback(mediaId, info)
                     // A stream below the selected step is reported instead of silently relabelled.
                     if (info.fellBack) {
@@ -848,18 +857,32 @@ class MusicService : MediaLibraryService(),
 
     }
 
-    /** "边听边下": enqueue the stream that just started playing, reusing its resolved URL. */
+    /**
+     * "边听边下": only the act of starting a track registers a download intent. Seek / skip do not
+     * re-trigger because [autoSaveTriggered] remembers the song until the next media transition;
+     * the worker downloads the complete song independently of playback position.
+     */
+    private fun triggerAutoSave(mediaId: String?) {
+        if (mediaId.isNullOrBlank() || mediaId in autoSaveTriggered) return
+        val info = mediaUriProvider.sourceInfo.value[mediaId] ?: return
+        scope.launch { maybeAutoSavePlayback(mediaId, info) }
+    }
+
     private suspend fun maybeAutoSavePlayback(mediaId: String, info: PlaybackSourceInfo) {
         if (info.name == "本地") return
+        if (mediaId in autoSaveTriggered) return
         if (player.currentMediaItem?.mediaId != mediaId) return
+        if (!player.isPlaying) return
         val prefs = dataStore.data.first()
         if (prefs[AutoDownloadOnPlayKey] != true) return
-        val wifiOnly = prefs[AutoDownloadOnPlayWifiOnlyKey] ?: true
-        if (wifiOnly && !onWifi()) return
         val tier = info.tier ?: return
         val metadata = player.mediaMetadata
         val title = metadata.title?.toString().orEmpty()
         if (title.isBlank()) return
+        val track = player.currentMediaItem?.localConfiguration?.tag
+            as? com.ljyh.mei.data.model.domain.MediaMetadata
+        val durationMs = track?.duration?.takeIf { it > 0 }
+            ?: metadata.durationMs?.takeIf { it > 0 } ?: 0L
         val quality = when (tier) {
             QualityTier.HiRes -> DownloadQuality.HIRES
             QualityTier.Lossless -> DownloadQuality.LOSSLESS
@@ -874,21 +897,15 @@ class MusicService : MediaLibraryService(),
                 artist = metadata.artist?.toString().orEmpty(),
                 album = metadata.albumTitle?.toString().orEmpty(),
                 cover = metadata.artworkUri?.toString().orEmpty(),
-                durationMs = metadata.durationMs?.takeIf { it > 0 } ?: 0L,
+                durationMs = durationMs,
                 quality = quality,
             )
+            autoSaveTriggered += mediaId
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             Timber.tag("MusicService").w("auto save on play failed: ${e.javaClass.simpleName}")
         }
-    }
-
-    private fun onWifi(): Boolean {
-        val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        val capabilities = manager.getNetworkCapabilities(manager.activeNetwork) ?: return false
-        return capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
     }
 
     private fun createDataSourceFactory(): DataSource.Factory {

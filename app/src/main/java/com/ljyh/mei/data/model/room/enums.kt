@@ -3,12 +3,14 @@ package com.ljyh.mei.data.model.room
 enum class SourceType { STREAM, DOWNLOAD, LOCAL }
 
 enum class DownloadStatus {
-    PENDING, WAITING_QUOTA, RESOLVING, DOWNLOADING, VERIFYING, PAUSED, COMPLETED, FAILED;
+    PENDING, WAITING_QUOTA, WAITING_NETWORK, WAITING_RETRY, RESOLVING, DOWNLOADING,
+    VERIFYING, PUBLISHING, PAUSED, COMPLETED, FAILED;
 
-    /** Stages a running worker can be in; the UI treats them as active. */
+    /** Stages a running or queued worker can be in; the UI treats them as active. */
     val isActive: Boolean
-        get() = this == PENDING || this == WAITING_QUOTA || this == RESOLVING ||
-            this == DOWNLOADING || this == VERIFYING
+        get() = this == PENDING || this == WAITING_QUOTA || this == WAITING_NETWORK ||
+            this == WAITING_RETRY || this == RESOLVING || this == DOWNLOADING ||
+            this == VERIFYING || this == PUBLISHING
 }
 
 /** Whether a locally stored download is still usable as a playback source. */

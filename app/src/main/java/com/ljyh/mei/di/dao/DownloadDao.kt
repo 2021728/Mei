@@ -16,8 +16,30 @@ interface DownloadDao {
     @Query("SELECT * FROM download_task ORDER BY createdAt DESC")
     fun getAll(): Flow<List<DownloadTask>>
 
-    @Query("SELECT COUNT(*) FROM download_task WHERE status IN ('PENDING','WAITING_QUOTA','RESOLVING','DOWNLOADING','VERIFYING')")
+    @Query("SELECT * FROM download_task WHERE status = 'COMPLETED' ORDER BY updatedAt DESC")
+    fun getCompleted(): Flow<List<DownloadTask>>
+
+    /** Completed downloads plus ones whose local file went missing/corrupt (still listed for retry). */
+    @Query("""
+        SELECT * FROM download_task
+        WHERE status = 'COMPLETED' OR (status = 'FAILED' AND failureCode LIKE 'LOCAL_FILE_%')
+        ORDER BY updatedAt DESC
+    """)
+    fun getDownloadedLibrary(): Flow<List<DownloadTask>>
+
+    @Query("SELECT COUNT(*) FROM download_task WHERE status = 'COMPLETED'")
+    fun completedCount(): Flow<Int>
+
+    @Query("SELECT COUNT(*) FROM download_task WHERE status IN ('PENDING','WAITING_QUOTA','WAITING_NETWORK','WAITING_RETRY','RESOLVING','DOWNLOADING','VERIFYING','PUBLISHING')")
     fun activeCount(): Flow<Int>
+
+    /** Runnable queue snapshot: manual tasks first, then oldest first. */
+    @Query("""
+        SELECT * FROM download_task
+        WHERE status IN ('PENDING','WAITING_NETWORK','WAITING_RETRY','RESOLVING','DOWNLOADING','VERIFYING','PUBLISHING')
+        ORDER BY CASE WHEN origin = 'AUTO_PLAY' THEN 1 ELSE 0 END, createdAt ASC
+    """)
+    suspend fun getQueue(): List<DownloadTask>
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(task: DownloadTask)
@@ -27,6 +49,27 @@ interface DownloadDao {
 
     @Query("UPDATE download_task SET status = :status, progress = :progress, updatedAt = :time WHERE songId = :songId")
     suspend fun updateProgress(songId: String, status: DownloadStatus, progress: Int, time: Long)
+
+    /** Progress + resume bookkeeping for the staging cache. */
+    @Query("""
+        UPDATE download_task
+        SET status = :status, progress = :progress, downloadedBytes = :bytes,
+            expectedBytes = COALESCE(:expected, expectedBytes),
+            etag = COALESCE(:etag, etag),
+            lastModified = COALESCE(:lastModified, lastModified),
+            updatedAt = :time
+        WHERE songId = :songId
+    """)
+    suspend fun updateDownloadState(
+        songId: String,
+        status: DownloadStatus,
+        progress: Int,
+        bytes: Long,
+        expected: Long?,
+        etag: String?,
+        lastModified: String?,
+        time: Long,
+    )
 
     @Query("UPDATE download_task SET url = :url, fileName = :fileName, fileType = :fileType WHERE songId = :songId")
     suspend fun updateFileInfo(songId: String, url: String, fileName: String, fileType: String)
@@ -40,19 +83,47 @@ interface DownloadDao {
     @Query("UPDATE download_task SET reusedFromPlayback = :reused WHERE songId = :songId")
     suspend fun updateReused(songId: String, reused: Boolean)
 
+    @Query("UPDATE download_task SET status = 'WAITING_NETWORK', updatedAt = :time WHERE songId = :songId")
+    suspend fun markWaitingNetwork(songId: String, time: Long)
+
+    /** Network came back: re-queue every task that was waiting for an unmetered connection. */
+    @Query("UPDATE download_task SET status = 'PENDING', updatedAt = :time WHERE status = 'WAITING_NETWORK'")
+    suspend fun releaseWaitingNetwork(time: Long)
+
+    @Query("""
+        UPDATE download_task
+        SET status = 'WAITING_RETRY', failureCode = :code, failureDetail = :detail,
+            retryCount = retryCount + 1, nextRetryAt = :nextRetryAt, updatedAt = :time
+        WHERE songId = :songId
+    """)
+    suspend fun markRetry(songId: String, code: String, detail: String, nextRetryAt: Long, time: Long)
+
     @Query("""
         UPDATE download_task
         SET status = 'FAILED', failureCode = :code, failureDetail = :detail,
-            verifiedQuality = NULL, qualityVerdict = NULL, updatedAt = :time
+            verifiedQuality = NULL, qualityVerdict = NULL, nextRetryAt = NULL, updatedAt = :time
         WHERE songId = :songId
     """)
     suspend fun fail(songId: String, code: String, detail: String, time: Long)
+
+    /** Failure with the integrity verdict recorded (truncated, size mismatch, ...). */
+    @Query("""
+        UPDATE download_task
+        SET status = 'FAILED', failureCode = :code, failureDetail = :detail,
+            integrityVerdict = :integrity, verifiedQuality = NULL, qualityVerdict = NULL,
+            nextRetryAt = NULL, updatedAt = :time
+        WHERE songId = :songId
+    """)
+    suspend fun failWithIntegrity(songId: String, code: String, detail: String, integrity: String?, time: Long)
 
     @Query("""
         UPDATE download_task
         SET status = 'COMPLETED', progress = 100, fileName = :fileName, fileType = :fileType,
             quality = :quality, claimedQuality = :claimedQuality, verifiedQuality = :quality,
-            qualityVerdict = :verdict, failureCode = NULL, failureDetail = NULL, updatedAt = :time
+            qualityVerdict = :verdict, failureCode = NULL, failureDetail = NULL,
+            verifiedDurationMs = :durationMs, actualBytes = :actualBytes,
+            integrityVerdict = :integrity, publishedUri = :publishedUri,
+            downloadedBytes = :actualBytes, nextRetryAt = NULL, updatedAt = :time
         WHERE songId = :songId
     """)
     suspend fun completeVerified(
@@ -62,6 +133,10 @@ interface DownloadDao {
         quality: String,
         claimedQuality: String?,
         verdict: String,
+        durationMs: Long,
+        actualBytes: Long,
+        integrity: String,
+        publishedUri: String?,
         time: Long,
     )
 
@@ -70,16 +145,27 @@ interface DownloadDao {
         UPDATE download_task
         SET status = 'COMPLETED', progress = 100, quality = :quality,
             verifiedQuality = :quality, qualityVerdict = :verdict,
-            failureCode = NULL, failureDetail = NULL, updatedAt = :time
+            verifiedDurationMs = :durationMs, actualBytes = :actualBytes,
+            integrityVerdict = 'OK', publishedUri = :publishedUri,
+            failureCode = NULL, failureDetail = NULL, nextRetryAt = NULL, updatedAt = :time
         WHERE songId = :songId
     """)
-    suspend fun completeExisting(songId: String, quality: String, verdict: String, time: Long)
+    suspend fun completeExisting(
+        songId: String,
+        quality: String,
+        verdict: String,
+        durationMs: Long,
+        actualBytes: Long,
+        publishedUri: String?,
+        time: Long,
+    )
 
-    /** Retry clears the previous failure and verification result before the worker runs again. */
+    /** Retry clears the previous failure but keeps staged bytes so the download resumes. */
     @Query("""
         UPDATE download_task
         SET status = 'PENDING', progress = 0, failureCode = NULL, failureDetail = NULL,
-            verifiedQuality = NULL, qualityVerdict = NULL, updatedAt = :time
+            verifiedQuality = NULL, qualityVerdict = NULL, retryCount = 0, nextRetryAt = NULL,
+            updatedAt = :time
         WHERE songId = :songId
     """)
     suspend fun retryReset(songId: String, time: Long)
@@ -107,6 +193,12 @@ interface DownloadDao {
     @Query("DELETE FROM download_task")
     suspend fun deleteAll()
 
-    @Query("UPDATE download_task SET status = 'FAILED', failureCode = COALESCE(failureCode, 'INTERRUPTED') WHERE status IN ('PENDING','WAITING_QUOTA','RESOLVING','DOWNLOADING','VERIFYING')")
+    @Query("""
+        UPDATE download_task SET status = 'PENDING', updatedAt = :time
+        WHERE status IN ('RESOLVING','DOWNLOADING','VERIFYING','PUBLISHING')
+    """)
+    suspend fun resetStaleActive(time: Long)
+
+    @Query("UPDATE download_task SET status = 'FAILED', failureCode = COALESCE(failureCode, 'INTERRUPTED') WHERE status IN ('PENDING','WAITING_QUOTA','WAITING_NETWORK','WAITING_RETRY','RESOLVING','DOWNLOADING','VERIFYING','PUBLISHING')")
     suspend fun markAllDownloadingAsFailed()
 }

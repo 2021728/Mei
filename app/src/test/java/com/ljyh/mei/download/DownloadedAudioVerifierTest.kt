@@ -76,6 +76,23 @@ class DownloadedAudioVerifierTest {
         assertEquals(QualityTier.Low, DownloadQualityJudge.floorFor(QualityTier.Low))
     }
 
+    @Test fun durationToleranceShrinksWithSongLength() {
+        assertEquals(2_000L, DownloadQualityJudge.toleranceMs(120_000L))
+        assertEquals(3_000L, DownloadQualityJudge.toleranceMs(300_000L))
+        assertEquals(5_000L, DownloadQualityJudge.toleranceMs(600_000L))
+        assertEquals(5_000L, DownloadQualityJudge.toleranceMs(1_800_000L))
+        // Ten seconds missing from a four-minute song is now rejected (old tolerance was 15 s).
+        assertEquals(
+            QualityVerdict.DURATION_MISMATCH,
+            DownloadQualityJudge.verdict(QualityTier.Lossless, QualityTier.Lossless, 230_000, 240_000),
+        )
+        // A small metadata drift inside the tolerance still passes.
+        assertEquals(
+            QualityVerdict.MATCH,
+            DownloadQualityJudge.verdict(QualityTier.Lossless, QualityTier.Lossless, 238_500, 240_000),
+        )
+    }
+
     // region fixtures
 
     private fun flac(sampleRate: Int, bitDepth: Int, totalSamples: Long): ByteArray {

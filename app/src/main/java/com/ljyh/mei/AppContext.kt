@@ -1,6 +1,10 @@
 package com.ljyh.mei
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import androidx.datastore.preferences.core.edit
 import coil3.ImageLoader
 import coil3.PlatformContext
@@ -23,6 +27,7 @@ import com.ljyh.mei.data.network.Resource
 import com.ljyh.mei.data.repository.DynamicCoverRepository
 import com.ljyh.mei.data.repository.LikedSongsRepository
 import com.ljyh.mei.data.repository.UserRepository
+import com.ljyh.mei.download.DownloadManager
 import com.ljyh.mei.utils.image.ArtworkRequestInterceptor
 import com.ljyh.mei.utils.power.canUseBatteryIntensiveFeatures
 import com.ljyh.mei.utils.preferences.dataStore
@@ -71,6 +76,23 @@ class AppContext : Application(), SingletonImageLoader.Factory {
         }
     }
 
+    /** Start (or resume) the download queue and wake it when an unmetered network appears. */
+    private fun scheduleDownloadQueue() {
+        DownloadManager.ensureQueueRunning(this)
+        runCatching {
+            val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            manager.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                    if (capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)) {
+                        startupScope.launch { DownloadManager.onNetworkAvailable(this@AppContext) }
+                    }
+                }
+            })
+        }.onFailure { error ->
+            Timber.tag("AppContext").w("Download network callback failed: %s", error.javaClass.simpleName)
+        }
+    }
+
     private val startupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
@@ -78,6 +100,7 @@ class AppContext : Application(), SingletonImageLoader.Factory {
         instance = this
         registerActivityLifecycleCallbacks(com.ljyh.mei.playback.usb.UsbAppVisibility)
         scheduleLocalSourceScan()
+        scheduleDownloadQueue()
         startupScope.launch {
             dataStore.data
                 .map { preferences -> preferences[CookieKey].orEmpty() to preferences[UserIdKey].orEmpty() }

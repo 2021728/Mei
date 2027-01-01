@@ -32,9 +32,7 @@ class LocalMusicScanner @Inject constructor(
             MediaStore.Audio.Media.RELATIVE_PATH,
         )
         val existing = songDao.getSongsBySourceOnce(SourceType.LOCAL).associateBy { it.id }
-        val downloadedPaths = songDao.getLocalSongs().first()
-            .asSequence()
-            .filter { it.sourceType == SourceType.DOWNLOAD }
+        val downloadedPaths = songDao.getSongsBySourceOnce(SourceType.DOWNLOAD)
             .mapNotNull { it.path }
             .toHashSet()
         val now = System.currentTimeMillis()

@@ -41,7 +41,7 @@ import com.ljyh.mei.di.dao.SongDao
         CachedLyric::class, DownloadTask::class, PlaylistSongCrossRef::class, AlbumSubscription::class,
         LocalSource::class
     ],
-    version = 22
+    version = 23
 )
 @TypeConverters(Converters::class)
 abstract class AppDatabase : RoomDatabase() {
@@ -262,11 +262,32 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_22_23 = object : Migration(22, 23) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                // Staging cache bookkeeping, resume validators and publish results on download tasks.
+                listOf(
+                    "relativePath TEXT",
+                    "expectedBytes INTEGER",
+                    "downloadedBytes INTEGER",
+                    "etag TEXT",
+                    "lastModified TEXT",
+                    "retryCount INTEGER NOT NULL DEFAULT 0",
+                    "nextRetryAt INTEGER",
+                    "verifiedDurationMs INTEGER",
+                    "actualBytes INTEGER",
+                    "integrityVerdict TEXT",
+                    "publishedUri TEXT",
+                ).forEach { column ->
+                    db.execSQL("ALTER TABLE download_task ADD COLUMN $column")
+                }
+            }
+        }
+
         internal val MIGRATIONS = arrayOf(
             MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12,
             MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16,
             MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20,
-            MIGRATION_20_21, MIGRATION_21_22,
+            MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23,
         )
 
         @Volatile

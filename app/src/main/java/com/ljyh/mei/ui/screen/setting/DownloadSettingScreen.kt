@@ -124,7 +124,7 @@ fun DownloadSettingScreen(
                 )
                 SwitchPreference(
                     title = { Text("边听边下") },
-                    description = "播放时复用刚解析的播放流自动加入下载，不额外请求音源；已在本地或下载中的歌曲会跳过",
+                    description = "播放开始时在后台把整首完整缓存到本地，与播放进度无关（快进/切歌不影响），支持断点续传与自动恢复；完成后出现在「已下载」",
                     checked = autoDownloadOnPlay,
                     onCheckedChange = onAutoDownloadOnPlayChange,
                 )
@@ -140,6 +140,11 @@ fun DownloadSettingScreen(
                     title = { Text("音源请求限额") },
                     description = "为网易云、解灰与各 LX 脚本分别设置每分钟请求上限",
                     onClick = { Screen.SourceQuota.navigate(navController) },
+                )
+                PreferenceEntry(
+                    title = { Text("已下载音乐") },
+                    description = "查看、播放和管理已完整下载的歌曲",
+                    onClick = { Screen.DownloadedLibrary.navigate(navController) },
                 )
                 PreferenceEntry(
                     title = { Text("下载管理") },

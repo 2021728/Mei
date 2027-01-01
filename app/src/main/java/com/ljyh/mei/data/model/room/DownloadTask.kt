@@ -34,4 +34,22 @@ data class DownloadTask(
     /** MANUAL or AUTO_PLAY. */
     val origin: String? = null,
     val durationMs: Long? = null,
+    /** Destination folder relative to external storage, e.g. Music/Mei/边听边下. */
+    val relativePath: String? = null,
+    /** Total bytes reported by HTTP; null when the server never stated a length. */
+    val expectedBytes: Long? = null,
+    /** Bytes already persisted in the staging cache (resumable). */
+    val downloadedBytes: Long? = null,
+    val etag: String? = null,
+    val lastModified: String? = null,
+    val retryCount: Int = 0,
+    val nextRetryAt: Long? = null,
+    /** Duration measured from the file itself. */
+    val verifiedDurationMs: Long? = null,
+    /** Size of the file that was actually published to MediaStore. */
+    val actualBytes: Long? = null,
+    /** IntegrityVerdict name: OK / TRUNCATED / SIZE_MISMATCH / DURATION_MISMATCH / UNDECODABLE. */
+    val integrityVerdict: String? = null,
+    /** MediaStore URI of the published file. */
+    val publishedUri: String? = null,
 )

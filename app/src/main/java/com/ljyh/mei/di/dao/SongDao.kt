@@ -18,7 +18,7 @@ interface SongDao {
     @Query("SELECT * FROM song")
     fun getAllSong(): Flow<List<Song>>
 
-    @Query("SELECT * FROM song WHERE path IS NOT NULL AND path != ''")
+    @Query("SELECT * FROM song WHERE path IS NOT NULL AND path != '' AND sourceType = 'LOCAL'")
     fun getLocalSongs(): Flow<List<Song>>
 
     @Query("SELECT * FROM song WHERE sourceType = :sourceType")
@@ -50,22 +50,22 @@ interface SongDao {
         insertSongs(songs)
     }
 
-    @Query("SELECT * FROM song WHERE folderPath = :folderPath")
+    @Query("SELECT * FROM song WHERE folderPath = :folderPath AND sourceType = 'LOCAL'")
     fun getSongsByFolder(folderPath: String): Flow<List<Song>>
 
-    @Query("SELECT DISTINCT album FROM song WHERE album != '' AND path IS NOT NULL AND path != ''")
+    @Query("SELECT DISTINCT album FROM song WHERE album != '' AND path IS NOT NULL AND path != '' AND sourceType = 'LOCAL'")
     fun getLocalAlbums(): Flow<List<String>>
 
-    @Query("SELECT DISTINCT artist FROM song WHERE artist != '[]' AND path IS NOT NULL AND path != ''")
+    @Query("SELECT DISTINCT artist FROM song WHERE artist != '[]' AND path IS NOT NULL AND path != '' AND sourceType = 'LOCAL'")
     fun getLocalArtists(): Flow<List<String>>
 
-    @Query("SELECT * FROM song WHERE artist LIKE '%\"' || :artist || '\"%' AND path IS NOT NULL AND path != ''")
+    @Query("SELECT * FROM song WHERE artist LIKE '%\"' || :artist || '\"%' AND path IS NOT NULL AND path != '' AND sourceType = 'LOCAL'")
     fun getLocalSongsByArtist(artist: String): Flow<List<Song>>
 
-    @Query("SELECT * FROM song WHERE artist LIKE '%' || :artist || '%' AND path IS NOT NULL AND path != ''")
+    @Query("SELECT * FROM song WHERE artist LIKE '%' || :artist || '%' AND path IS NOT NULL AND path != '' AND sourceType = 'LOCAL'")
     fun getLocalSongsByArtistContains(artist: String): Flow<List<Song>>
 
-    @Query("SELECT * FROM song WHERE album = :album AND path IS NOT NULL AND path != ''")
+    @Query("SELECT * FROM song WHERE album = :album AND path IS NOT NULL AND path != '' AND sourceType = 'LOCAL'")
     fun getLocalSongsByAlbum(album: String): Flow<List<Song>>
 
     @Query("SELECT * FROM song WHERE fileFormat IN ('flac','wav','ape','dsf','dff') AND path IS NOT NULL AND path != ''")

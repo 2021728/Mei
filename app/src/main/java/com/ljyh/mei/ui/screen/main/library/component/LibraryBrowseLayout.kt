@@ -119,6 +119,11 @@ fun LibraryBrowseLayout(
                         startPadding = 0.dp
                     )
                 }
+                item(key = "offline_entry") {
+                    OfflineLibraryEntryRow(
+                        Modifier.padding(rowPadding).padding(top = 4.dp)
+                    )
+                }
                 when {
                     !signedIn -> item(key = "login") {
                         MeiStatePanel(

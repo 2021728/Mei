@@ -18,6 +18,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import timber.log.Timber
 import java.io.File
+import kotlin.math.abs
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -33,6 +34,7 @@ class LocalSourceRegistry @Inject constructor(
     private val songDao: SongDao,
     private val downloadDao: DownloadDao,
     private val verifier: DownloadedAudioVerifier,
+    private val integrity: AudioIntegrityVerifier,
 ) {
     data class ScanSummary(val total: Int, val ok: Int, val missing: Int, val corrupt: Int)
 
@@ -262,16 +264,31 @@ class LocalSourceRegistry @Inject constructor(
         }.getOrDefault(false)
         if (!exists) return@withContext Probe(false, null, null, 0, 0)
         val modifiedAt = if (isContent) 0L else runCatching { File(uri.path ?: path).lastModified() }.getOrDefault(0L)
+        if (!isContent) {
+            // Full check: container header + platform decode of start/tail (catches truncated files).
+            val report = integrity.verify(File(uri.path ?: path))
+            val tier = if (report.ok) report.tier else null
+            return@withContext Probe(true, report.facts, tier, size, modifiedAt)
+        }
+        val platform = runCatching { integrity.probeUri(context, uri) }.getOrNull()
         val head = runCatching {
             context.contentResolver.openInputStream(uri)?.use { verifier.readHead(it) } ?: ByteArray(0)
         }.getOrDefault(ByteArray(0))
         val parsed = if (head.isNotEmpty() && size > 0) verifier.verifyHead(head, size) else null
-        if (parsed != null) return@withContext Probe(true, parsed.facts, parsed.tier, size, modifiedAt)
-        if (!isContent) {
-            val fileResult = verifier.verify(File(uri.path ?: path))
-            return@withContext Probe(true, fileResult.facts, fileResult.tier, size, modifiedAt)
+        if (parsed != null) {
+            val platformAvailable = platform?.available == true
+            val truncated = platformAvailable && (!platform!!.startDecodable || !platform.tailDecodable)
+            val durationMismatch = platformAvailable && platform!!.durationMs?.let { platformDuration ->
+                val headerDuration = parsed.facts?.durationMs
+                headerDuration != null && headerDuration > 0 &&
+                    abs(headerDuration - platformDuration) > DownloadQualityJudge.toleranceMs(platformDuration)
+            } ?: false
+            if (truncated || durationMismatch) {
+                return@withContext Probe(true, parsed.facts, null, size, modifiedAt)
+            }
+            return@withContext Probe(true, parsed.facts, parsed.tier, size, modifiedAt)
         }
-        // Unknown container behind a content URI: copy once so the tag library can read it.
+        // Unknown container behind a content URI: copy once so the decoder / tag library can read it.
         val temp = File(context.cacheDir, "local-source-probe-${System.nanoTime()}.tmp")
         try {
             val copied = runCatching {
@@ -280,8 +297,8 @@ class LocalSourceRegistry @Inject constructor(
                 } != null
             }.getOrDefault(false)
             if (!copied) return@withContext Probe(true, null, null, size, modifiedAt)
-            val result = verifier.verify(temp)
-            Probe(true, result.facts, result.tier, size, modifiedAt)
+            val report = integrity.verify(temp)
+            Probe(true, report.facts, if (report.ok) report.tier else null, size, modifiedAt)
         } finally {
             temp.delete()
         }

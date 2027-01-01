@@ -17,6 +17,7 @@ import com.ljyh.mei.ui.screen.about.AboutScreen
 import com.ljyh.mei.ui.screen.history.HistoryScreen
 import com.ljyh.mei.ui.screen.local.LocalMusicScreen
 import com.ljyh.mei.ui.screen.local.LocalSongListScreen
+import com.ljyh.mei.ui.screen.local.DownloadedLibraryScreen
 import com.ljyh.mei.ui.screen.main.library.LibraryCollection
 import com.ljyh.mei.ui.screen.daily.EveryDay
 import com.ljyh.mei.ui.screen.setting.GlassSettingsScreen
@@ -187,6 +188,10 @@ internal fun NavGraphBuilder.navigationBuilder(
 
     pageDestination(Screen.LocalMusic.route) {
         LocalMusicScreen(scrollBehavior)
+    }
+
+    pageDestination(Screen.DownloadedLibrary.route) {
+        DownloadedLibraryScreen(scrollBehavior)
     }
 
     pageDestination(
