@@ -56,6 +56,8 @@ fun LibraryBrowseLayout(
     onLogin: () -> Unit,
     onRetry: () -> Unit,
     onOpenProfile: () -> Unit = {},
+    onOpenDownloaded: () -> Unit = {},
+    onOpenLocal: () -> Unit = {},
 ) {
     val source = rememberHazeState()
     val listState = rememberLazyListState()
@@ -121,7 +123,9 @@ fun LibraryBrowseLayout(
                 }
                 item(key = "offline_entry") {
                     OfflineLibraryEntryRow(
-                        Modifier.padding(rowPadding).padding(top = 4.dp)
+                        onOpenDownloaded = onOpenDownloaded,
+                        onOpenLocal = onOpenLocal,
+                        modifier = Modifier.padding(rowPadding).padding(top = 4.dp),
                     )
                 }
                 when {

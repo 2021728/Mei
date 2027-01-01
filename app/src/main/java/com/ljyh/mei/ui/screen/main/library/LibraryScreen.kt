@@ -99,6 +99,8 @@ internal fun LibraryScreen(
                 },
                 onLogin = { Screen.ContentSettings.navigate(nav) },
                 onOpenProfile = { Screen.PersonalCenter.navigate(nav) },
+                onOpenDownloaded = { Screen.DownloadedLibrary.navigate(nav) },
+                onOpenLocal = { Screen.LocalMusic.navigate(nav) },
                 onRetry = { viewModel.refresh() },
             ),
         )

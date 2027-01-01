@@ -25,6 +25,8 @@ internal data class LibraryPageActions(
     val onLogin: () -> Unit,
     val onRetry: () -> Unit,
     val onOpenProfile: () -> Unit = {},
+    val onOpenDownloaded: () -> Unit = {},
+    val onOpenLocal: () -> Unit = {},
 )
 
 @Composable
@@ -40,5 +42,6 @@ internal fun LibrarySinglePaneContent(state: LibraryPageState, actions: LibraryP
         state.scrollBehavior, state.preparingPlayback, state.canPlay,
         actions.onPlayLiked, actions.onOpenPlaylist, actions.onOpenAlbum,
         actions.onOpenCollection, actions.onLogin, actions.onRetry, actions.onOpenProfile,
+        actions.onOpenDownloaded, actions.onOpenLocal,
     )
 }

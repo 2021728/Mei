@@ -1,6 +1,5 @@
 package com.ljyh.mei.ui.screen.main.library.component
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -25,19 +24,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import com.ljyh.mei.di.AppDatabase
-import com.ljyh.mei.ui.local.LocalNavController
-import com.ljyh.mei.ui.screen.Screen
 
 /**
  * Always-visible entry row for offline content: downloaded songs (managed by Mei) and the
  * device-scanned local music, kept as two separate destinations so they never get mixed up.
  */
 @Composable
-internal fun OfflineLibraryEntryRow(modifier: Modifier = Modifier) {
-    val nav = LocalNavController.current
+internal fun OfflineLibraryEntryRow(
+    onOpenDownloaded: () -> Unit,
+    onOpenLocal: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val context = LocalContext.current
     val db = AppDatabase.getDatabase(context)
     val downloadedCount by db.downloadDao().completedCount().collectAsState(initial = 0)
@@ -50,13 +49,15 @@ internal fun OfflineLibraryEntryRow(modifier: Modifier = Modifier) {
             subtitle = if (downloadedCount > 0) "$downloadedCount 首 · 可离线播放" else "离线可播",
             icon = Icons.Rounded.Download,
             modifier = Modifier.weight(1f),
-        ) { Screen.DownloadedLibrary.navigate(nav) }
+            onClick = onOpenDownloaded,
+        )
         OfflineEntryCard(
             title = "本地音乐",
             subtitle = "设备里的音频文件",
             icon = Icons.Rounded.Folder,
             modifier = Modifier.weight(1f),
-        ) { Screen.LocalMusic.navigate(nav) }
+            onClick = onOpenLocal,
+        )
     }
 }
 
