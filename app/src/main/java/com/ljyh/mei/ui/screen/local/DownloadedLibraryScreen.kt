@@ -420,7 +420,9 @@ private fun DownloadedItemRow(
             Spacer(Modifier.height(2.dp))
             when {
                 item.missing -> Text(
-                    "本地文件已丢失 · 可重新下载",
+                    item.task.failureDetail?.takeIf { it.isNotBlank() }
+                        ?.let { "下载失败：$it · 可重新下载" }
+                        ?: "本地文件已丢失 · 可重新下载",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.error,
                 )

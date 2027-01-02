@@ -264,6 +264,12 @@ internal class SongDownloadProcessor(
             verdict == QualityVerdict.UNKNOWN
         ) {
             stagingCache.discard(songId, qualityName)
+            if (usedReuse && allowPlaybackHint) {
+                // The reused stream measured below the request; never hand it out again, and give
+                // the chain one attempt at a better source instead of failing on the same URL.
+                playbackStreamCache.invalidate(songId)
+                return process(songId, allowPlaybackHint = false, isWorkerStopping = isWorkerStopping)
+            }
             val code = when (verdict) {
                 QualityVerdict.BELOW_FLOOR -> FailureCode.QUALITY_BELOW_FLOOR
                 QualityVerdict.DURATION_MISMATCH -> FailureCode.DURATION_MISMATCH
@@ -276,12 +282,18 @@ internal class SongDownloadProcessor(
                     append("（低于下限 ${DownloadQualityJudge.floorFor(requestedTier).label}）")
                 }
             }
+            Timber.tag("DownloadWorker").w(
+                "Quality %s for %s: measured=%s container=%s mime=%s rate=%s depth=%s kbps=%s durMs=%s bytes=%s",
+                verdict, task.songTitle, verifiedTier, report.facts?.container, report.facts?.mime,
+                report.facts?.sampleRate, report.facts?.bitDepth, report.facts?.bitrateKbps,
+                report.durationMs, report.bytes,
+            )
             return failWithIntegrity(songId, code, detail, report.verdict.name)
         }
 
         // 3. Metadata, then tag a COPY so the verified original survives a tagging failure.
         val metadata = fetchMetadata(task)
-        val suffix = audioSource.fileType
+        val suffix = verifiedSuffix(report, audioSource.fileType)
         val fileName = "${DownloadFileNames.songBaseName(task.songTitle, task.songArtist)}.$suffix"
         val readyFile = File(tempDir(), "ready-${staging.name}.$suffix")
         var publishSource = staging
@@ -341,6 +353,24 @@ internal class SongDownloadProcessor(
     }
 
     // region resolution
+
+    /**
+     * The suffix (and MediaStore MIME derived from it) follows the container that was actually
+     * verified: a source announcing "aac" often serves an MP4/M4A stream (ftypM4A), which must
+     * not be saved as a raw .aac file.
+     */
+    private fun verifiedSuffix(report: IntegrityReport, declared: String): String {
+        val mime = report.facts?.mime?.lowercase().orEmpty()
+        return when {
+            mime.contains("flac") -> "flac"
+            mime.contains("mp4") || mime.contains("m4a") || mime.contains("mp4a") -> "m4a"
+            mime.contains("wav") -> "wav"
+            mime.contains("ogg") -> "ogg"
+            mime.contains("opus") -> "opus"
+            mime.contains("mpeg") || mime.contains("mp3") -> "mp3"
+            else -> declared
+        }
+    }
 
     private suspend fun playbackHint(songId: String, requestedTier: QualityTier): DownloadAudioSource? {
         val accepted = QualityTier.downloadTiers(

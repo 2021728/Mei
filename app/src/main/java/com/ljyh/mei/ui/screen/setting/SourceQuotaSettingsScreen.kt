@@ -129,7 +129,7 @@ private fun QuotaRow(
     val values = (presets + current).distinct().sorted()
     ListPreference(
         title = { Text(label) },
-        description = description,
+        description = "$description 当前：${if (current == 0) "不限" else "$current 次/分钟"}",
         selectedValue = current,
         values = values,
         valueText = { if (it == 0) "不限" else "$it 次/分钟" },

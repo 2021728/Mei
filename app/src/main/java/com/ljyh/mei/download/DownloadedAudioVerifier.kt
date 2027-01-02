@@ -53,7 +53,17 @@ class DownloadedAudioVerifier @Inject constructor() {
         }
 
     private fun parseHead(bytes: ByteArray, sizeBytes: Long): Result? =
-        parseFlac(bytes, sizeBytes) ?: parseMp3(bytes, sizeBytes) ?: parseWav(bytes, sizeBytes)
+        parseFlac(bytes, sizeBytes) ?: parseWav(bytes, sizeBytes) ?: run {
+            // MP4/M4A streams (AAC) must not be scanned for MPEG audio frames: random bytes in
+            // their moov/mdat boxes look like 12 kHz / 8 kbps sync words and would be misread as
+            // a low-quality MP3. Leave them to taglib or the platform decoder.
+            if (looksLikeMp4(bytes)) return@run null
+            parseMp3(bytes, sizeBytes)
+        }
+
+    private fun looksLikeMp4(b: ByteArray): Boolean =
+        b.size >= 12 && b[4] == 'f'.code.toByte() && b[5] == 't'.code.toByte() &&
+            b[6] == 'y'.code.toByte() && b[7] == 'p'.code.toByte()
 
     private fun parseFlac(b: ByteArray, size: Long): Result? {
         if (b.size < 8 || b[0] != 'f'.code.toByte() || b[1] != 'L'.code.toByte() ||
@@ -124,23 +134,61 @@ class DownloadedAudioVerifier @Inject constructor() {
                             layer == 2 -> 1152
                             else -> 384
                         }
-                        val frames = xingFrames(b, i, version, channelMode)
-                        val durationMs: Long? = when {
-                            frames != null && frames > 0 ->
-                                frames * samplesPerFrame * 1000L / sampleRate
-                            else -> size * 8 / bitrateKbps
+                        val padding = (b2 ushr 1) and 0x01
+                        val frameLength = when (layer) {
+                            1 -> (12 * bitrateKbps * 1000 / sampleRate + padding) * 4
+                            2 -> 144 * bitrateKbps * 1000 / sampleRate + padding
+                            else -> (if (version == 1) 144 else 72) * bitrateKbps * 1000 / sampleRate + padding
                         }
-                        val avgKbps = if (durationMs != null && durationMs > 0) {
-                            ((size * 8) / durationMs).toInt().coerceAtLeast(1)
-                        } else bitrateKbps
-                        val facts = Facts("mp3", "audio/mpeg", sampleRate, null, avgKbps, durationMs)
-                        return Result(facts, AudioFormatTier.of("audio/mpeg", sampleRate, avgKbps * 1000, null))
+                        // A lone sync word is not enough: the next frame must sit exactly one frame
+                        // length later with a matching header, or we are looking at random bytes.
+                        val next = i + frameLength
+                        val chained = frameLength <= 0 || next + 4 > b.size ||
+                            isMatchingFrameHeader(b, next, version, layer, sampleRate)
+                        if (frameLength > 0 && chained) {
+                            val frames = xingFrames(b, i, version, channelMode)
+                            val durationMs: Long? = when {
+                                frames != null && frames > 0 ->
+                                    frames * samplesPerFrame * 1000L / sampleRate
+                                else -> size * 8 / bitrateKbps
+                            }
+                            val avgKbps = if (durationMs != null && durationMs > 0) {
+                                ((size * 8) / durationMs).toInt().coerceAtLeast(1)
+                            } else bitrateKbps
+                            val facts = Facts("mp3", "audio/mpeg", sampleRate, null, avgKbps, durationMs)
+                            return Result(facts, AudioFormatTier.of("audio/mpeg", sampleRate, avgKbps * 1000, null))
+                        }
                     }
                 }
             }
             i++
         }
         return null
+    }
+
+    /** True when [pos] holds a frame header with the same MPEG version, layer and sample rate. */
+    private fun isMatchingFrameHeader(
+        b: ByteArray,
+        pos: Int,
+        version: Int,
+        layer: Int,
+        sampleRate: Int,
+    ): Boolean {
+        if (pos + 4 > b.size) return false
+        val b0 = b[pos].toInt() and 0xFF
+        val b1 = b[pos + 1].toInt() and 0xFF
+        if (b0 != 0xFF || (b1 and 0xE0) != 0xE0) return false
+        val versionBits = (b1 ushr 3) and 0x03
+        val layerBits = (b1 ushr 1) and 0x03
+        if (versionBits == 1 || layerBits == 0) return false
+        val nextVersion = when (versionBits) { 3 -> 1; 2 -> 2; else -> 25 }
+        val nextLayer = when (layerBits) { 1 -> 3; 2 -> 2; else -> 1 }
+        if (nextVersion != version || nextLayer != layer) return false
+        val b2 = b[pos + 2].toInt() and 0xFF
+        val bitrateIdx = (b2 ushr 4) and 0x0F
+        val sampleIdx = (b2 ushr 2) and 0x03
+        if (bitrateIdx == 0 || bitrateIdx == 15 || sampleIdx == 3) return false
+        return sampleRateTable(nextVersion).getOrNull(sampleIdx) == sampleRate
     }
 
     private fun xingFrames(b: ByteArray, frameStart: Int, version: Int, channelMode: Int): Long? {

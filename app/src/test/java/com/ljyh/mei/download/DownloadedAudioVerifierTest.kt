@@ -41,6 +41,30 @@ class DownloadedAudioVerifierTest {
         assertNull(verifier.verifyHead(ByteArray(64), 1_000))
     }
 
+    @Test fun mp4BytesAreNotMistakenForALowBitrateMp3() {
+        // M4A/AAC (NetEase's 320k response) with a stray sync-like sequence in its payload: the
+        // MP4 signature must send it to the taglib/platform path instead of a fake 12 kHz frame.
+        val mp4 = ByteArray(8192).also {
+            "ftypM4A isom".toByteArray().copyInto(it, 4)
+            it[2048] = 0xFF.toByte()
+            it[2049] = 0xE2.toByte()
+            it[2050] = 0x14.toByte()
+            it[2051] = 0x00
+        }
+        assertNull(verifier.verifyHead(mp4, mp4.size.toLong()))
+    }
+
+    @Test fun loneSyncWordInsideRandomDataIsIgnored() {
+        // A valid-looking frame header followed by zeros does not chain to a second frame.
+        val junk = ByteArray(8192).also {
+            it[100] = 0xFF.toByte()
+            it[101] = 0xFB.toByte()
+            it[102] = 0xE0.toByte()
+            it[103] = 0x00
+        }
+        assertNull(verifier.verifyHead(junk, junk.size.toLong()))
+    }
+
     @Test fun judgeDistinguishesMatchFallbackBelowFloorAndUnknown() {
         assertEquals(
             QualityVerdict.MATCH,
@@ -113,11 +137,20 @@ class DownloadedAudioVerifierTest {
             streamInfo + ByteArray(32)
     }
 
-    /** A single MPEG-1 Layer III frame header (44.1 kHz, no padding, no CRC). */
+    /** Consecutive MPEG-1 Layer III frames (44.1 kHz, no padding, no CRC). */
     private fun mp3Frame(bitrateIndex: Int, sampleIndex: Int): ByteArray {
-        val b1 = 0xFB.toByte()
-        val b2 = ((bitrateIndex shl 4) or (sampleIndex shl 2)).toByte()
-        return byteArrayOf(0xFF.toByte(), b1, b2, 0x00) + ByteArray(4096)
+        val kbps = intArrayOf(0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0)[bitrateIndex]
+        val frameLength = 144 * kbps * 1000 / 44_100
+        val frames = 4
+        val out = ByteArray(frameLength * frames)
+        for (f in 0 until frames) {
+            val p = f * frameLength
+            out[p] = 0xFF.toByte()
+            out[p + 1] = 0xFB.toByte()
+            out[p + 2] = ((bitrateIndex shl 4) or (sampleIndex shl 2)).toByte()
+            out[p + 3] = 0x00
+        }
+        return out
     }
 
     // endregion

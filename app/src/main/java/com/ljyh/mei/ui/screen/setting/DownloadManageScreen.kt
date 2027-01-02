@@ -415,7 +415,9 @@ private fun qualitySummary(task: DownloadTask): String? {
         }
         DownloadStatus.COMPLETED -> {
             val extras = listOfNotNull(
-                if (task.reusedFromPlayback == true) "复用播放流" else null,
+                if (task.reusedFromPlayback == true && source?.startsWith("播放复用") != true) {
+                    "复用播放流"
+                } else null,
                 if (task.origin == "AUTO_PLAY") "边听边下" else null,
             )
             if (verdict == QualityVerdict.FALLBACK.name) {
