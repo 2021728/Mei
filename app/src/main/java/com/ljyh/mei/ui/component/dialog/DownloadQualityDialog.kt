@@ -8,7 +8,9 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -18,6 +20,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -28,7 +31,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.ljyh.mei.constants.DownloadQuality
 import com.ljyh.mei.download.Android10LyricTree
@@ -38,13 +40,14 @@ fun DownloadConfirmDialog(
     currentQuality: DownloadQuality,
     downloadPath: String,
     onDismiss: () -> Unit,
-    onConfirm: (saveSeparateLyrics: Boolean) -> Unit,
+    onConfirm: (quality: DownloadQuality, saveSeparateLyrics: Boolean) -> Unit,
     onGoToSettings: () -> Unit,
     onGoToDownloadManage: () -> Unit = {},
     recoveryNote: String? = null,
 ) {
     val context = LocalContext.current
     var saveSeparateLyrics by rememberSaveable { mutableStateOf(false) }
+    var selectedQuality by rememberSaveable { mutableStateOf(currentQuality) }
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) {
@@ -92,18 +95,25 @@ fun DownloadConfirmDialog(
                     Spacer(Modifier.height(12.dp))
                 }
                 Text(
-                    text = "当前音质",
+                    text = "下载音质",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(4.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    DownloadQuality.entries.forEach { option ->
+                        FilterChip(
+                            selected = selectedQuality == option,
+                            onClick = { selectedQuality = option },
+                            label = { Text(option.label) },
+                        )
+                    }
+                }
                 Text(
-                    text = currentQuality.label,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = currentQuality.description,
+                    text = selectedQuality.description,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -148,7 +158,7 @@ fun DownloadConfirmDialog(
                     ((Build.VERSION.SDK_INT == 29 && Android10LyricTree.grantedTree(context) == null) ||
                         (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager()))
                 ) requestLyricStorage()
-                else onConfirm(saveSeparateLyrics)
+                else onConfirm(selectedQuality, saveSeparateLyrics)
             }) {
                 Text("开始下载")
             }

@@ -19,8 +19,12 @@ interface DownloadDao {
     @Query("SELECT * FROM download_task WHERE status = 'COMPLETED' ORDER BY updatedAt DESC")
     fun getCompleted(): Flow<List<DownloadTask>>
 
-    /** Completed downloads plus retryable failures: local files missing/corrupt or a re-download
-     *  of a song that still has a library entry (so a failed retry never hides the song). */
+    /**
+     * Completed downloads plus retryable failures: local files missing/corrupt or a re-download
+     * of a song that still has a library entry (so a failed retry never hides the song). Active
+     * tasks for songs that already exist stay listed too, so a quality upgrade never makes the
+     * row vanish while the new file is being fetched.
+     */
     @Query("""
         SELECT * FROM download_task
         WHERE status = 'COMPLETED'
@@ -28,6 +32,9 @@ interface DownloadDao {
                 failureCode LIKE 'LOCAL_FILE_%'
                 OR songId IN (SELECT id FROM song)
            ))
+           OR (status IN ('PENDING','WAITING_QUOTA','WAITING_NETWORK','WAITING_RETRY',
+                          'RESOLVING','DOWNLOADING','VERIFYING','PUBLISHING')
+               AND songId IN (SELECT id FROM song))
         ORDER BY updatedAt DESC
     """)
     fun getDownloadedLibrary(): Flow<List<DownloadTask>>

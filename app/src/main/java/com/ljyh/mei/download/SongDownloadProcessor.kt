@@ -76,9 +76,11 @@ internal class SongDownloadProcessor(
             ?: "Music/Mei/${DownloadFileNames.playlistName("未分类")}"
         val staging = stagingCache.fileFor(songId, qualityName)
 
-        // 1. An existing, healthy local file with a verified matching quality is kept as-is.
+        // 1. An existing, healthy local file at or above the requested tier is kept as-is; a
+        //    lower one becomes the baseline that an upgrade download has to beat.
         val existingSong = db.songDao().getSong(songId).first()
         val existingPath = existingSong?.path?.takeIf { it.isNotBlank() }
+        var baseline: UpgradeBaseline? = null
         if (existingPath != null && localSourceRegistry.isPlayableSource(songId, existingPath)) {
             val verifiedFile = localSourceRegistry.verifyExisting(existingPath)
             val existingTier = verifiedFile.tier ?: localSourceRegistry.verifiedTierOf(songId)
@@ -103,12 +105,37 @@ internal class SongDownloadProcessor(
                 )
                 return ProcessResult.COMPLETED
             }
+            if (existingTier != null && DownloadUpgrade.isUpgrade(existingTier, requestedTier)) {
+                baseline = UpgradeBaseline(
+                    path = existingPath,
+                    tier = existingTier,
+                    durationMs = verifiedFile.facts?.durationMs ?: (existingSong.duration * 1000L),
+                    bytes = fileSizeOf(existingPath),
+                )
+            }
             // Lower quality / broken leftover: fall through and replace it with a fresh download.
+        }
+
+        // An automatic upgrade is opportunistic: if it cannot improve on the stored file, the
+        // existing download is restored as completed instead of being shown as failed.
+        suspend fun failed(code: FailureCode, detail: String, integrity: String? = null): ProcessResult {
+            val base = baseline
+            if (base != null && task.origin == DownloadManager.ORIGIN_AUTO_PLAY) {
+                restoreBaseline(songId, requestedTier, base)
+                return ProcessResult.COMPLETED
+            }
+            return if (integrity != null) {
+                failWithIntegrity(songId, code, detail, integrity)
+            } else {
+                fail(songId, code, detail)
+            }
         }
 
         setStatus(songId, DownloadStatus.RESOLVING)
         var usedReuse = false
-        var audio: DownloadAudioSource? = if (allowPlaybackHint) playbackHint(songId, requestedTier) else null
+        var audio: DownloadAudioSource? = if (allowPlaybackHint) {
+            playbackHint(songId, requestedTier, baseline?.tier)
+        } else null
         if (audio != null) {
             usedReuse = true
             dao.updateReused(songId, true)
@@ -123,7 +150,7 @@ internal class SongDownloadProcessor(
             var current = audio
             if (current == null) {
                 if (resolveRounds >= 3) {
-                    return fail(songId, FailureCode.NO_SOURCE, "没有可用音源（或所有音源均无${requestedTier.label}档位）")
+                    return failed(FailureCode.NO_SOURCE, "没有可用音源（或所有音源均无${requestedTier.label}档位）")
                 }
                 resolveRounds++
                 val resolved = try {
@@ -137,7 +164,15 @@ internal class SongDownloadProcessor(
                     null
                 }
                 if (resolved == null) {
-                    return fail(songId, FailureCode.NO_SOURCE, "没有可用音源（或所有音源均无${requestedTier.label}档位）")
+                    return failed(FailureCode.NO_SOURCE, "没有可用音源（或所有音源均无${requestedTier.label}档位）")
+                }
+                val base = baseline
+                val offeredTier = resolved.tier
+                if (base != null && offeredTier != null && !DownloadUpgrade.isImprovement(base.tier, offeredTier)) {
+                    // Nothing better than the stored file is on offer; keep it untouched.
+                    stagingCache.discard(songId, qualityName)
+                    restoreBaseline(songId, requestedTier, base)
+                    return ProcessResult.COMPLETED
                 }
                 audio = resolved
                 current = resolved
@@ -197,8 +232,7 @@ internal class SongDownloadProcessor(
                         usedReuse = false
                     }
                     if (resolveRounds >= 3) {
-                        return fail(
-                            songId, FailureCode.SOURCE_EXPIRED,
+                        return failed(FailureCode.SOURCE_EXPIRED,
                             "音源地址失效，已尝试重新解析（已保留 ${staging.length() / 1024} KB，可重试续传）",
                         )
                     }
@@ -212,8 +246,7 @@ internal class SongDownloadProcessor(
                         val code = if (outcome.failure == FetchFailure.INCOMPLETE) {
                             FailureCode.INCOMPLETE
                         } else FailureCode.HTTP_ERROR
-                        return fail(
-                            songId, code,
+                        return failed(code,
                             "下载中断（已保留 ${staging.length() / 1024} KB 缓存，可重试续传）",
                         )
                     }
@@ -226,12 +259,12 @@ internal class SongDownloadProcessor(
                     return ProcessResult.WAITING_RETRY
                 }
                 is FetchOutcome.Fatal -> {
-                    return fail(songId, FailureCode.HTTP_ERROR, "下载失败（HTTP ${outcome.httpCode ?: "-"}）")
+                    return failed(FailureCode.HTTP_ERROR, "下载失败（HTTP ${outcome.httpCode ?: "-"}）")
                 }
             }
         }
-        val finalOutcome = completedOutcome ?: return fail(songId, FailureCode.HTTP_ERROR, "下载失败")
-        val audioSource = audio ?: return fail(songId, FailureCode.NO_SOURCE, "没有可用音源")
+        val finalOutcome = completedOutcome ?: return failed(FailureCode.HTTP_ERROR, "下载失败")
+        val audioSource = audio ?: return failed(FailureCode.NO_SOURCE, "没有可用音源")
         if (isPaused(songId) || isWorkerStopping()) return ProcessResult.PAUSED
 
         // 2. Byte-complete: verify the staged file before anything else touches it.
@@ -254,12 +287,24 @@ internal class SongDownloadProcessor(
                 IntegrityVerdict.DURATION_MISMATCH -> FailureCode.DURATION_MISMATCH
                 else -> FailureCode.QUALITY_UNKNOWN
             }
-            return failWithIntegrity(songId, code, report.detail, report.verdict.name)
+            return failed(code, report.detail, report.verdict.name)
         }
         val verifiedTier = report.tier!!
         val verdict = DownloadQualityJudge.verdict(
             requestedTier, verifiedTier, report.durationMs, expectedDurationMs,
         )
+        val base = baseline
+        if (base != null && !DownloadUpgrade.isImprovement(base.tier, verifiedTier)) {
+            // The fetched file is not an upgrade (same or lower tier): throw it away and keep the
+            // stored file, reporting the request as fallen back to what is already on disk.
+            stagingCache.discard(songId, qualityName)
+            Timber.tag("DownloadWorker").w(
+                "Upgrade for %s not an improvement: measured=%s stored=%s",
+                task.songTitle, verifiedTier, base.tier,
+            )
+            restoreBaseline(songId, requestedTier, base)
+            return ProcessResult.COMPLETED
+        }
         if (verdict == QualityVerdict.BELOW_FLOOR || verdict == QualityVerdict.DURATION_MISMATCH ||
             verdict == QualityVerdict.UNKNOWN
         ) {
@@ -288,7 +333,7 @@ internal class SongDownloadProcessor(
                 report.facts?.sampleRate, report.facts?.bitDepth, report.facts?.bitrateKbps,
                 report.durationMs, report.bytes,
             )
-            return failWithIntegrity(songId, code, detail, report.verdict.name)
+            return failed(code, detail, report.verdict.name)
         }
 
         // 3. Metadata, then tag a COPY so the verified original survives a tagging failure.
@@ -323,13 +368,18 @@ internal class SongDownloadProcessor(
         // 4. Publish a brand-new MediaStore entry (never adopt a same-named leftover) and verify its size.
         setStatus(songId, DownloadStatus.PUBLISHING)
         val publishBytes = publishSource.length()
+        // Keep the previous download alive until the new entry is fully written; it is removed
+        // right after the upgrade is recorded, and excluded from the same-name cleanup below.
+        val oldPath = base?.path
+            ?: existingSong?.takeIf { it.sourceType == SourceType.DOWNLOAD }
+                ?.path?.takeIf { it.isNotBlank() }
+        val keepUri = oldPath?.takeIf { it.startsWith("content://") }
         val mediaStoreUri = withContext(Dispatchers.IO) {
-            insertToMediaStore(context, publishSource, fileName, suffix, relativePath, publishBytes)
+            insertToMediaStore(context, publishSource, fileName, suffix, relativePath, publishBytes, keepUri)
         }
         readyFile.delete()
         if (mediaStoreUri == null) {
-            return fail(
-                songId, FailureCode.PUBLISH_MISMATCH,
+            return failed(FailureCode.PUBLISH_MISMATCH,
                 "写入系统媒体库失败或写入后大小不一致（缓存已保留，可重试）",
             )
         }
@@ -348,6 +398,13 @@ internal class SongDownloadProcessor(
         localSourceRegistry.recordVerifiedDownload(
             songId, mediaStoreUri.toString(), report.facts, verifiedTier, durationMs,
         )
+        if (oldPath != null && oldPath != mediaStoreUri.toString()) {
+            deleteLocalFile(oldPath)
+            // MediaStore uniquifies a display name while the old entry still exists, so the
+            // replacement can land as "Title - Artist (1).m4a"; restore the clean name now that
+            // the old file is gone.
+            renamePublishedEntry(mediaStoreUri, fileName)
+        }
         stagingCache.discard(songId, qualityName)
         return ProcessResult.COMPLETED
     }
@@ -372,11 +429,75 @@ internal class SongDownloadProcessor(
         }
     }
 
-    private suspend fun playbackHint(songId: String, requestedTier: QualityTier): DownloadAudioSource? {
+    /** Best tier already on disk; an upgrade has to strictly beat it before replacing it. */
+    private data class UpgradeBaseline(
+        val path: String,
+        val tier: QualityTier,
+        val durationMs: Long?,
+        val bytes: Long,
+    )
+
+    /** Keeps the stored file and marks the task completed with the tier that is actually there. */
+    private suspend fun restoreBaseline(
+        songId: String,
+        requestedTier: QualityTier,
+        base: UpgradeBaseline,
+    ) {
+        val verdict = DownloadUpgrade.keptExistingVerdict(requestedTier, base.tier, base.durationMs)
+        dao.completeExisting(
+            songId, base.tier.label, verdict.name,
+            base.durationMs ?: 0L, base.bytes, base.path, now(),
+        )
+    }
+
+    /** Removes the replaced download (MediaStore entry or plain file) after a successful upgrade. */
+    private fun deleteLocalFile(path: String) {
+        runCatching {
+            if (path.startsWith("content://")) {
+                context.contentResolver.delete(path.toUri(), null, null)
+            } else {
+                File(path).delete()
+            }
+        }.onFailure {
+            Timber.tag("DownloadWorker").w("Replace cleanup failed: %s", it.javaClass.simpleName)
+        }
+    }
+
+    private fun renamePublishedEntry(uri: Uri, displayName: String) {
+        runCatching {
+            val resolver = context.contentResolver
+            val current = resolver.query(
+                uri, arrayOf(MediaStore.MediaColumns.DISPLAY_NAME), null, null, null,
+            )?.use { cursor ->
+                val index = cursor.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                if (index >= 0 && cursor.moveToFirst()) cursor.getString(index) else null
+            }
+            if (!current.isNullOrBlank() && current != displayName) {
+                resolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME, displayName) },
+                    null, null,
+                )
+            }
+        }.onFailure {
+            Timber.tag("DownloadWorker").w("Rename after replace failed: %s", it.javaClass.simpleName)
+        }
+    }
+
+    private suspend fun playbackHint(
+        songId: String,
+        requestedTier: QualityTier,
+        mustBeat: QualityTier? = null,
+    ): DownloadAudioSource? {
         val accepted = QualityTier.downloadTiers(
             requestedTier, DownloadQualityJudge.floorFor(requestedTier),
         )
         val entry = playbackStreamCache.take(songId, accepted) ?: return null
+        // An upgrade only makes sense with a cached stream strictly above the stored tier.
+        if (mustBeat != null) {
+            val entryTier = entry.tier
+            if (entryTier == null || !DownloadUpgrade.isImprovement(mustBeat, entryTier)) return null
+        }
         val type = entry.fileType?.takeIf { it.isNotBlank() }
             ?: audioUrlProbe.inspect(entry.url, entry.headers)?.fileType
         val ext = DownloadFileNames.audioExtension(type.orEmpty(), entry.url) ?: return null
@@ -640,9 +761,10 @@ internal class SongDownloadProcessor(
         fileType: String,
         relativePath: String,
         expectedBytes: Long,
+        keepUri: String? = null,
     ): Uri? {
         val resolver = context.contentResolver
-        deleteExistingMediaStoreEntries(context, displayName, relativePath)
+        deleteExistingMediaStoreEntries(context, displayName, relativePath, keepUri)
         val mimeType = when (fileType.lowercase()) {
             "flac" -> "audio/flac"
             "aac" -> "audio/aac"
@@ -700,7 +822,12 @@ internal class SongDownloadProcessor(
         }.getOrNull()
     }
 
-    private fun deleteExistingMediaStoreEntries(context: Context, displayName: String, relativePath: String) {
+    private fun deleteExistingMediaStoreEntries(
+        context: Context,
+        displayName: String,
+        relativePath: String,
+        keepUri: String? = null,
+    ) {
         val collection = MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
         val selection =
             "${MediaStore.Audio.Media.DISPLAY_NAME} = ? AND ${MediaStore.Audio.Media.RELATIVE_PATH} = ?"
@@ -714,9 +841,10 @@ internal class SongDownloadProcessor(
                 }
         }
         ids.forEach { id ->
-            runCatching {
-                context.contentResolver.delete(ContentUris.withAppendedId(collection, id), null, null)
-            }
+            val uri = ContentUris.withAppendedId(collection, id)
+            // The file being upgraded stays untouched until the replacement is safely published.
+            if (keepUri != null && uri.toString() == keepUri) return@forEach
+            runCatching { context.contentResolver.delete(uri, null, null) }
         }
     }
 

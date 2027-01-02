@@ -239,9 +239,9 @@ fun CommonOverlayHandler(
             currentQuality = downloadQuality,
             downloadPath = downloadPath,
             onDismiss = { pendingDownload = null },
-            onConfirm = { saveSeparateLyrics ->
+            onConfirm = { quality, saveSeparateLyrics ->
                 pendingDownload = null
-                playerViewModel.downloadSong(song, context, saveSeparateLyrics)
+                playerViewModel.downloadSong(song, context, quality, saveSeparateLyrics)
             },
             onGoToSettings = {
                 pendingDownload = null

@@ -81,9 +81,10 @@ private data class DownloadedItem(
     val song: Song,
     val source: LocalSource?,
 ) {
-    val missing: Boolean get() = task.status == DownloadStatus.FAILED ||
-        source?.state == LocalSourceState.MISSING.name
-    val corrupt: Boolean get() = source?.state == LocalSourceState.CORRUPT.name
+    val active: Boolean get() = task.status.isActive
+    val missing: Boolean get() = !active && (task.status == DownloadStatus.FAILED ||
+        source?.state == LocalSourceState.MISSING.name)
+    val corrupt: Boolean get() = !active && source?.state == LocalSourceState.CORRUPT.name
     val broken: Boolean get() = missing || corrupt
     val batchLabel: String
         get() = if (task.origin == DownloadManager.ORIGIN_AUTO_PLAY) "边听边下"
@@ -419,13 +420,19 @@ private fun DownloadedItemRow(
             )
             Spacer(Modifier.height(2.dp))
             when {
-                item.missing -> Text(
-                    item.task.failureDetail?.takeIf { it.isNotBlank() }
-                        ?.let { "下载失败：$it · 可重新下载" }
-                        ?: "本地文件已丢失 · 可重新下载",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.error,
-                )
+                item.missing -> {
+                    val detail = item.task.failureDetail?.takeIf { it.isNotBlank() }
+                    val label = when {
+                        detail == null -> "本地文件已丢失 · 可重新下载"
+                        item.task.failureCode?.startsWith("LOCAL_FILE_") == true -> detail
+                        else -> "下载失败：$detail · 可重新下载"
+                    }
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 item.corrupt -> Text(
                     "本地文件已损坏或不完整 · 可重新下载",
                     style = MaterialTheme.typography.labelSmall,
@@ -469,6 +476,7 @@ private fun DownloadedItemRow(
 }
 
 private fun qualityLabel(task: DownloadTask): String {
+    if (task.status.isActive) return activeStatusLabel(task)
     val verified = task.verifiedQuality?.takeIf { it.isNotBlank() }
         ?: task.quality.takeIf { it.isNotBlank() } ?: "未知音质"
     return if (task.qualityVerdict == QualityVerdict.FALLBACK.name) {
@@ -476,6 +484,22 @@ private fun qualityLabel(task: DownloadTask): String {
         "实测 $verified · 已回退（请求 $requested）"
     } else {
         "实测 $verified · 已校验"
+    }
+}
+
+/** In-place progress line for a re-download / quality upgrade of a track already in the list. */
+private fun activeStatusLabel(task: DownloadTask): String {
+    val requested = DownloadQuality.entries.firstOrNull { it.name == task.requestedQuality }?.label ?: "目标音质"
+    return when (task.status) {
+        DownloadStatus.PENDING -> "等待升级至 $requested"
+        DownloadStatus.WAITING_QUOTA -> "等待音源额度 · $requested"
+        DownloadStatus.WAITING_NETWORK -> "等待 Wi‑Fi · $requested"
+        DownloadStatus.WAITING_RETRY -> "下载中断，稍后自动续传 · $requested"
+        DownloadStatus.RESOLVING -> "正在查找 $requested 音源…"
+        DownloadStatus.DOWNLOADING -> "正在下载 $requested · ${task.progress}%"
+        DownloadStatus.VERIFYING -> "正在校验 $requested 音质…"
+        DownloadStatus.PUBLISHING -> "正在写入媒体库…"
+        else -> "正在下载 $requested…"
     }
 }
 

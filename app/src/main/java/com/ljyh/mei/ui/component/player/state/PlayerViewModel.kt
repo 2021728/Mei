@@ -284,23 +284,21 @@ class PlayerViewModel @Inject constructor(
     fun downloadSong(
         metadata: MediaMetadata,
         context: android.content.Context,
+        quality: com.ljyh.mei.constants.DownloadQuality,
         saveSeparateLyrics: Boolean = false,
     ) {
         viewModelScope.launch {
-            val songId = metadata.id.toString()
             val downloadPath = AppContext.instance.dataStore[DownloadPathKey]
                 ?: DownloadManager.getDefaultDownloadPath()
-            val local = songId in DownloadManager.existingLocalSongIds(context, listOf(songId))
             DownloadManager.enqueueTracks(
                 context = context,
                 tracks = listOf(metadata),
                 playlistName = "单曲下载",
-                quality = DownloadManager.defaultQuality(context),
+                quality = quality,
                 downloadPath = downloadPath,
                 saveSeparateLyrics = saveSeparateLyrics,
             )
-            val message = if (local) "已添加到歌词修复队列" else "已添加到下载队列"
-            android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
+            android.widget.Toast.makeText(context, "已添加到下载队列", android.widget.Toast.LENGTH_SHORT).show()
         }
     }
 

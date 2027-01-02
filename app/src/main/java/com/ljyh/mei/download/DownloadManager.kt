@@ -14,7 +14,9 @@ import com.ljyh.mei.constants.DownloadQualityKey
 import com.ljyh.mei.data.model.domain.MediaMetadata
 import com.ljyh.mei.data.model.room.DownloadStatus
 import com.ljyh.mei.data.model.room.DownloadTask
+import com.ljyh.mei.data.model.room.LocalSourceState
 import com.ljyh.mei.di.AppDatabase
+import com.ljyh.mei.playback.source.QualityTier
 import com.ljyh.mei.utils.preferences.dataStore
 import dagger.hilt.android.EntryPointAccessors
 import kotlinx.coroutines.Dispatchers
@@ -83,10 +85,13 @@ object DownloadManager {
         quality: DownloadQuality,
         saveSeparateLyrics: Boolean = false,
         origin: String = ORIGIN_MANUAL,
+        relativePathOverride: String? = null,
     ) {
         DownloadWorker.createNotificationChannel(context)
         val app = context.applicationContext
-        val relativePath = "Music/Mei/${DownloadFileNames.playlistName(playlistName)}"
+        val relativePath = relativePathOverride
+            ?.takeIf { DownloadFileNames.isSafeRelativePath(it) }
+            ?: "Music/Mei/${DownloadFileNames.playlistName(playlistName)}"
         withContext(Dispatchers.IO) {
             val dao = AppDatabase.getDatabase(app).downloadDao()
             val now = System.currentTimeMillis()
@@ -320,6 +325,9 @@ object DownloadManager {
      * "边听边下": register ONE download intent for the song that just started playing. The
      * worker checks [PlaybackStreamCache] first so the URL just resolved for playback can be
      * used without another source request; playback position / seeking never touches this task.
+     *
+     * If the song is already downloaded at a lower tier and the playback stream is a higher
+     * tier, a fresh task is queued to upgrade the stored file; a lower or equal tier is ignored.
      */
     suspend fun autoSaveFromPlayback(
         context: Context,
@@ -335,14 +343,23 @@ object DownloadManager {
         if (songId in pausedIds) return
         val db = AppDatabase.getDatabase(context)
         val existing = db.downloadDao().getBySongId(songId)
+        val requestedTier = QualityTier.fromDownloadQuality(quality)
+        var upgrading = false
         if (existing != null) {
             // An in-flight, waiting or paused task already covers this song.
             if (existing.status.isActive || existing.status == DownloadStatus.PAUSED) return
             if (existing.status == DownloadStatus.COMPLETED) {
                 val path = db.songDao().getSongOnce(songId)?.path
-                val ledger = db.localSourceDao().get(songId)?.state
-                val healthy = ledger == null || ledger == com.ljyh.mei.data.model.room.LocalSourceState.OK.name
-                if (healthy && !path.isNullOrBlank() && fileOpenable(context, path)) return
+                val ledger = db.localSourceDao().get(songId)
+                val healthy = ledger == null || ledger.state == LocalSourceState.OK.name
+                if (healthy && !path.isNullOrBlank() && fileOpenable(context, path)) {
+                    val existingTier = QualityTier.parse(ledger?.tier)
+                        ?: QualityTier.entries.firstOrNull { it.label == existing.verifiedQuality }
+                        ?: QualityTier.parse(existing.requestedQuality)
+                    // Only a strictly higher playback tier is worth fetching again.
+                    if (!DownloadUpgrade.isUpgrade(existingTier, requestedTier)) return
+                    upgrading = true
+                }
             }
         }
         val path = context.dataStore.data.first()[DownloadPathKey] ?: getDefaultDownloadPath()
@@ -356,14 +373,15 @@ object DownloadManager {
                     songArtist = artist.split("/").map { it.trim() }.filter { it.isNotBlank() },
                     songAlbum = album,
                     songCover = cover,
-                    duration = durationMs,
+                    duration = if (durationMs > 0) durationMs else existing?.durationMs ?: 0L,
                     fileType = "",
                 ),
             ),
             playlistName = "边听边下",
             quality = quality,
-            saveSeparateLyrics = false,
+            saveSeparateLyrics = if (upgrading) existing?.saveSeparateLyrics == true else false,
             origin = ORIGIN_AUTO_PLAY,
+            relativePathOverride = if (upgrading) existing?.relativePath else null,
         )
     }
 

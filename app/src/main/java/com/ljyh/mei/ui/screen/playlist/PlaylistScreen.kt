@@ -240,8 +240,8 @@ fun PlaylistScreen(
             recoveryNote = if (downloadState.uncertainSubmission)
                 "上次下载提交结果尚未确认，请先查看下载管理，避免重复提交。" else null,
             onDismiss = viewModel.downloads::dismiss,
-            onConfirm = { separateLyrics ->
-                viewModel.downloads.confirm(PlaylistDownloadOptions(downloadQuality, downloadPath, separateLyrics))
+            onConfirm = { quality, separateLyrics ->
+                viewModel.downloads.confirm(PlaylistDownloadOptions(quality, downloadPath, separateLyrics))
             },
             onGoToSettings = {
                 viewModel.downloads.dismiss()

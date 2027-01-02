@@ -868,14 +868,30 @@ class MusicService : MediaLibraryService(),
         scope.launch { maybeAutoSavePlayback(mediaId, info) }
     }
 
+    /**
+     * A stored local file is playing: its online stream cannot be reused, but if the user's
+     * current playback quality is explicitly higher than the file's tier, save-while-playing
+     * queues a background upgrade. [DownloadManager.autoSaveFromPlayback] ignores non-upgrades.
+     */
+    private suspend fun selectedDownloadQuality(): DownloadQuality? {
+        val saved = dataStore.data.first()[MusicQualityKey] ?: return DownloadQuality.EXHIGH
+        val music = MusicQuality.entries.firstOrNull {
+            it.text == saved.lowercase() || it.name == saved
+        } ?: MusicQuality.EXHIGH
+        return when (QualityTier.fromMusicQuality(music)) {
+            QualityTier.HiRes -> DownloadQuality.HIRES
+            QualityTier.Lossless -> DownloadQuality.LOSSLESS
+            QualityTier.High -> DownloadQuality.EXHIGH
+            QualityTier.Low -> DownloadQuality.STANDARD
+        }
+    }
+
     private suspend fun maybeAutoSavePlayback(mediaId: String, info: PlaybackSourceInfo) {
-        if (info.name == "本地") return
         if (mediaId in autoSaveTriggered) return
         if (player.currentMediaItem?.mediaId != mediaId) return
         if (!player.isPlaying) return
         val prefs = dataStore.data.first()
         if (prefs[AutoDownloadOnPlayKey] != true) return
-        val tier = info.tier ?: return
         val metadata = player.mediaMetadata
         val title = metadata.title?.toString().orEmpty()
         if (title.isBlank()) return
@@ -883,11 +899,16 @@ class MusicService : MediaLibraryService(),
             as? com.ljyh.mei.data.model.domain.MediaMetadata
         val durationMs = track?.duration?.takeIf { it > 0 }
             ?: metadata.durationMs?.takeIf { it > 0 } ?: 0L
-        val quality = when (tier) {
-            QualityTier.HiRes -> DownloadQuality.HIRES
-            QualityTier.Lossless -> DownloadQuality.LOSSLESS
-            QualityTier.High -> DownloadQuality.EXHIGH
-            QualityTier.Low -> DownloadQuality.STANDARD
+        val quality = if (info.name == "本地") {
+            selectedDownloadQuality() ?: return
+        } else {
+            val tier = info.tier ?: return
+            when (tier) {
+                QualityTier.HiRes -> DownloadQuality.HIRES
+                QualityTier.Lossless -> DownloadQuality.LOSSLESS
+                QualityTier.High -> DownloadQuality.EXHIGH
+                QualityTier.Low -> DownloadQuality.STANDARD
+            }
         }
         try {
             DownloadManager.autoSaveFromPlayback(

@@ -155,7 +155,7 @@ internal fun AlbumDetailScreen(
     val (downloadQuality) = rememberEnumPreference(DownloadQualityKey, DownloadQuality.EXHIGH)
 
     // 5. 下载处理逻辑
-    fun doDownload(tracks: List<MediaMetadata>, saveSeparateLyrics: Boolean) {
+    fun doDownload(tracks: List<MediaMetadata>, quality: DownloadQuality, saveSeparateLyrics: Boolean) {
         scope.launch {
             if (tracks.isEmpty()) return@launch
 
@@ -169,7 +169,7 @@ internal fun AlbumDetailScreen(
             DownloadManager.enqueueTracks(
                 context = context,
                 tracks = tracks,
-                quality = downloadQuality,
+                quality = quality,
                 playlistName = playlistName,
                 playlistId = id.toString(),
                 downloadPath = downloadPath,
@@ -194,9 +194,9 @@ internal fun AlbumDetailScreen(
             currentQuality = downloadQuality,
             downloadPath = downloadPath,
             onDismiss = { showDownloadDialog = false },
-            onConfirm = { saveSeparateLyrics ->
+            onConfirm = { quality, saveSeparateLyrics ->
                 showDownloadDialog = false
-                doDownload(pendingDownloadTracks, saveSeparateLyrics)
+                doDownload(pendingDownloadTracks, quality, saveSeparateLyrics)
             },
             onGoToSettings = {
                 showDownloadDialog = false
